@@ -12,23 +12,20 @@ every change ships blind, and their reports are your only feedback.
 
 ## Where each app's code lives
 
-This skill lives in Mateus's apps repo (`.claude/skills/pythonista/`). Each app is in
-`apps/<app-name>/`, and the repo's README lists them and its conventions. The repo is the
-source of truth: read and change the code there, never from attachments or old chat copies.
-If Mateus edited an app on his phone, ask for his file and commit it first, then work on top.
+Mateus's Pythonista apps live in his **myapps** repo (`mateuspiresl/myapps`), in
+`apps/<app-name>/`. Load the **myapps** skill for the repo side: getting the repo, adding an app,
+the README, pushing to `main` (no pull request needed). The repo is the source of truth: read
+and change the code there, never from attachments or old chat copies.
 
-- **Get the repo:** if it isn't in the session yet, attach it with `add_repo` (push access) and
-  clone it.
 - **Phone layout:** Pythonista's iCloud has a `myapps/` folder mirroring `apps/`
   (`myapps/<app>/<script>.py`, each app's data next to it), with `myapps/update_apps.py` on top.
 - **Phone updates:** the **Update Apps** script (`apps/pythonista-updater/update_apps.py`) finds
   every folder under `apps/` that has a `pythonista.json`, shows which differ from `main` and
-  updates all or the chosen ones. A new Pythonista app needs a line
-  there, plus a row in the README's app table.
+  updates all or the chosen ones.
 
 ## Working on an app
 
-1. **Get the script** from the repo (above).
+1. **Get the script** from the myapps repo (see the myapps skill).
 2. **Read its header first.** Each app documents itself in its top docstring: features,
    storage, external rules, how it works, optimizations to keep, how to test. If an app has
    no header, write one as part of your first change.
@@ -49,10 +46,10 @@ If Mateus edited an app on his phone, ask for his file and commit it first, then
    - Say plainly what only ran on stand-ins: `objc_util` calls, `ui` drawing and web-view JS.
 6. **Update the header** so it describes the app as it is now: features, storage, how it works,
    optimizations. It's documentation, not a change log: no dates, versions or before/after notes.
-7. **Deliver:** commit and push following the repo's README (it says whether changes go
-   straight to `main` or through a pull request). Mateus then runs **Update Apps** on the phone.
-   A new Pythonista app needs a `pythonista.json` in its folder (`{"name": "..."}`) and a row in
-   the README's app table; Update Apps then finds and installs it.
+7. **Deliver:** commit and push to `main` of the myapps repo (no pull request; see the myapps
+   skill). Mateus then runs **Update Apps** on the phone. A new Pythonista app needs a
+   `pythonista.json` in its folder (`{"name": "..."}`) and a row in the README's app table;
+   Update Apps then finds and installs it.
    - **If a previous run got stuck:** force-quit Pythonista first.
    - **In your message:** say in a few lines what changed, how to try it, and what's untested.
    - **When something fails:** ask for the last lines of the app's log, or a screenshot of the

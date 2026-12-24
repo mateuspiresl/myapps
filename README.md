@@ -19,8 +19,9 @@ apps/<app-name>/   one folder per app, of any kind
 - **This repo is the source of truth.** Sessions change the code here, never from old chat
   copies or attachments. If Mateus edited an app on his phone, his copy is saved here first.
 - **Names in English**, folders in kebab-case (`sticker-packs`).
-- **Changes land through pull requests** into `main`: work on a branch, open a PR, Mateus merges.
-  `main` is what the phone pulls.
+- **Changes are pushed straight to `main`**, no pull request needed. `main` is what the phone pulls.
+- **Working here:** the `myapps` skill (`.claude/skills/myapps/`) says how to add and change apps;
+  the `pythonista` skill covers Pythonista apps.
 
 ## Apps
 
