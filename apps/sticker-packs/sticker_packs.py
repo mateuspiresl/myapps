@@ -49,7 +49,8 @@ FEATURES
       pythonista3://myapps/sticker-packs/sticker_packs.py?action=run&root=icloud
       Not an ?exec= URL: that freezes a copy and breaks __file__.
 
-STORAGE (folder StickerPacks/ next to this script)
+STORAGE (Pythonista's local storage, ~/Documents/StickerPacksData/StickerPacks/; not in iCloud,
+where opening any file took over a second)
   <pack_id>/pack.json  {id, name, publisher, animated, tray, edit, sent, copy, seq, created,
                         stickers: [{file, src, crop, rot90, fine, emojis, sound}]}
     file: 512x512 WebP sent to WhatsApp. src: original (<n>_src.jpg/png/gif), crop is
@@ -61,11 +62,14 @@ STORAGE (folder StickerPacks/ next to this script)
     seen stops re-downloads; gifs and videos force one re-fetch of pins stored as stills
     by older syncs.
   settings.json        publisher, board_url
-  debug.log            one line per risky step, flushed to disk (survives crashes);
+  ../debug.log         one line per risky step, flushed to disk (survives crashes);
                        timing and peak-memory figures on encoding steps; timings of
                        every startup step, pack icons, grid loading and slow previews.
-  Outside that folder: ~/Library/Caches/StickerPacks holds the grid previews (max 200 MB,
-  local to the phone, safe to lose: they are made again when needed).
+  ../debug.log and ../previews/ sit one level up, in StickerPacksData/. previews/ holds the
+  grid previews (max 200 MB, safe to delete: they are made again when needed).
+  If there is a StickerPacks/ folder next to the script (iCloud) and no local one, the first
+  launch copies it (copy_from_icloud) and leaves the original alone. It is not used or updated
+  after that.
 
 WHATSAPP RULES THE CODE FOLLOWS (re-check https://raw.githubusercontent.com/
 WhatsApp/stickers/main/iOS/README.md when changing sending or encoding)
@@ -121,6 +125,7 @@ OPTIMIZATIONS AND WHY (keep them)
     decoded one at a time; the encoder page reloads before each animation (wasm
     memory only grows); Python pops frames as it hands them over; grid
     animations are small copies (make_preview: 180 px, <=30 frames), only for cells on screen.
+  - Data stays in local storage: in iCloud every open() cost about 1.2 s, whatever the size.
   - Startup reads only pack.json files, inbox.json and one folder listing; icons follow
     after the list shows. No sticker file is read before that. requests is imported on
     first use (LazyRequests). mark() times each step; log_startup writes them in one line.
@@ -163,6 +168,7 @@ import shutil
 import struct
 import threading
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin
 
 mark('standard modules')
@@ -191,8 +197,11 @@ class LazyRequests(object):
 requests = LazyRequests()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.join(HERE, 'StickerPacks')
-SETTINGS = os.path.join(ROOT, 'settings.json')
+ICLOUD_ROOT = os.path.join(HERE, 'StickerPacks')     # where the data was before; only copied from
+BASE = os.path.join(os.path.expanduser('~'), 'Documents', 'StickerPacksData')   # on the phone
+LOCAL_ROOT = os.path.join(BASE, 'StickerPacks')
+LOG = os.path.join(BASE, 'debug.log')
+CACHE = os.path.join(BASE, 'previews')
 SIZE = 512
 MARGIN = 16                       # WhatsApp recommends a 16 px transparent margin
 MAX_STICKER_BYTES = 100 * 1024
@@ -211,13 +220,23 @@ WHATSAPP_URL = 'whatsapp://stickerPack'
 # Storage
 # =====================================================================
 
-LOG = os.path.join(ROOT, 'debug.log')
+
+def use_root(path):
+    """Point the app at a data folder."""
+    global ROOT, SETTINGS, INBOX_DIR, INBOX_JSON
+    ROOT = path
+    SETTINGS = os.path.join(ROOT, 'settings.json')
+    INBOX_DIR = os.path.join(ROOT, '_inbox')
+    INBOX_JSON = os.path.join(INBOX_DIR, 'inbox.json')
+
+
+use_root(LOCAL_ROOT)
 
 
 def log(msg):
-    """Append to StickerPacks/debug.log and flush to disk, so it survives a crash."""
+    """Append to debug.log and flush to disk, so it survives a crash."""
     try:
-        os.makedirs(ROOT, exist_ok=True)
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
         with open(LOG, 'a', encoding='utf-8') as f:
             f.write('%s %s\n' % (time.strftime('%H:%M:%S'), msg))
             f.flush()
@@ -273,6 +292,72 @@ def save_setting(key, value):
     s[key] = value
     os.makedirs(ROOT, exist_ok=True)
     write_json(SETTINGS, s)
+
+
+def needs_copy():
+    """True until the data next to the script has been copied to the phone's own storage.
+    LOCAL_ROOT only appears once a copy is complete."""
+    return os.path.isdir(ICLOUD_ROOT) and not os.path.exists(LOCAL_ROOT)
+
+
+def copy_from_icloud(progress):
+    """Copy ICLOUD_ROOT to LOCAL_ROOT; the original is only read. The copy is built in a
+    .partial folder and renamed when every file is there with the right size, so an
+    interrupted copy continues on the next launch."""
+    t0, partial = time.time(), LOCAL_ROOT + '.partial'
+    names, waiting = [], 0
+    for folder, dirs, files in os.walk(ICLOUD_ROOT):
+        dirs[:] = [d for d in dirs if d != '.previews']
+        for f in files:
+            if f.startswith('.') and f.endswith('.icloud'):
+                waiting += 1                    # placeholder: the file isn't on the phone
+            elif not (folder == ICLOUD_ROOT and f == 'debug.log'):
+                names.append(os.path.relpath(os.path.join(folder, f), ICLOUD_ROOT))
+    log('copy: %d files, %d not downloaded' % (len(names), waiting))
+    if waiting:
+        raise RuntimeError('%d files are in iCloud but not on this phone. In the Files app, touch '
+                           'and hold the StickerPacks folder, tap Download Now, then open this '
+                           'app again.' % waiting)
+    os.makedirs(BASE, exist_ok=True)
+    if not os.path.exists(partial):
+        progress('Copying your stickers to this phone...\n(only this once)')
+        try:                                    # one native copy of the whole folder: fastest
+            ok = ObjCClass('NSFileManager').defaultManager().copyItemAtPath_toPath_error_(
+                ns(ICLOUD_ROOT), ns(partial), None)
+            log('copy: native copy returned %s after %.1f s' % (ok, time.time() - t0))
+        except Exception as e:
+            log('copy: native copy failed: %r' % e)
+
+    def missing():
+        out = []
+        for n in names:
+            try:
+                if (os.path.getsize(os.path.join(partial, n))
+                        == os.path.getsize(os.path.join(ICLOUD_ROOT, n))):
+                    continue
+            except OSError:
+                pass
+            out.append(n)
+        return out
+
+    left = missing()
+    if left:
+        log('copy: %d files left, one by one' % len(left))
+
+        def one(n):
+            dst = os.path.join(partial, n)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(os.path.join(ICLOUD_ROOT, n), dst)
+        with ThreadPoolExecutor(6) as pool:
+            for k, _ in enumerate(pool.map(one, left), 1):
+                progress('Copying your stickers to this phone...\n%d of %d (only this once)'
+                         % (k, len(left)))
+        left = missing()
+    if left:
+        raise RuntimeError('%d files could not be copied.' % len(left))
+    os.makedirs(partial, exist_ok=True)         # an empty source folder
+    os.replace(partial, LOCAL_ROOT)
+    log('copy: done, %d files in %.1f s' % (len(names), time.time() - t0))
 
 
 def pack_dir(p):
@@ -1027,8 +1112,6 @@ def make_encoder(parent):
 # =====================================================================
 
 DEFAULT_BOARD = 'https://www.pinterest.com/mateusplpl/stickers/'
-INBOX_DIR = os.path.join(ROOT, '_inbox')
-INBOX_JSON = os.path.join(INBOX_DIR, 'inbox.json')
 PIN_API = 'https://www.pinterest.com/resource/%sResource/get/'
 PIN_HEADERS = {
     'Accept': 'application/json, text/javascript, */*, q=0.01',
@@ -1997,17 +2080,13 @@ def to_uri(data):
     return 'data:%s;base64,%s' % (mime, base64.b64encode(data).decode('ascii'))
 
 
-# Previews live in the app's own cache folder, not in iCloud next to the stickers. iOS may
-# empty it when storage is low; they are simply made again.
-CACHE = os.path.join(os.path.expanduser('~'), 'Library', 'Caches', 'StickerPacks')
 CACHE_MAX_BYTES = 200 * 1024 * 1024
 CELL_BG = (239, 239, 239)                # the grid cells' #efefef
 
 
 def cached(path, kind, make):
     """Bytes of make(path), kept on disk until the file at path changes."""
-    st = os.stat(path)
-    key = '%s|%s|%d|%d' % (kind, os.path.relpath(path, ROOT), st.st_mtime_ns, st.st_size)
+    key = '%s|%s|%d' % (kind, os.path.relpath(path, ROOT), os.path.getsize(path))
     out = os.path.join(CACHE, hashlib.md5(key.encode('utf-8')).hexdigest())
     try:
         with open(out, 'rb') as f:
@@ -2127,6 +2206,7 @@ def read_bytes(path):
 class GridWeb(ui.View):
     """A grid of images in a web view. The page shows at once with empty cells; a loader thread
     then fills in what the page asks for. Taps and selection come back through app:// links."""
+    current = None                       # the newest grid: older ones stop loading
 
     def __init__(self, on_tap=None, on_select=None):
         self.on_tap, self.on_select = on_tap, on_select
@@ -2149,6 +2229,7 @@ class GridWeb(ui.View):
                     '<div class="b chk">\u2713</div></div>'
                     % (i, ' src="%s"' % uri if uri else '', ''.join(c['badges'])))
         self.gen, self.cells = self.gen + 1, cells
+        GridWeb.current = self
         self.wv.load_html(GRID_HTML % {
             'cols': cols, 'cells': ''.join(html(i, c) for i, c in enumerate(cells)),
             'body': 'sel' if selecting else '', 'gen': self.gen,
@@ -2169,14 +2250,14 @@ class GridWeb(ui.View):
         Its own thread, so dialogs and actions (ui.in_background) never wait for it."""
         t0, n = time.time(), 0
         try:
-            while True:
+            while GridWeb.current is self:
                 gen, cells = self.gen, self.cells
                 want = json.loads(self.wv.eval_js('want()') or '{}')
                 if want.get('gen') != gen or not want.get('cells'):
                     break
                 kind = want['kind']
                 for i in want['cells']:
-                    if gen != self.gen:
+                    if gen != self.gen or GridWeb.current is not self:
                         break
                     cell, uri = cells[i], ''
                     try:
@@ -2725,6 +2806,7 @@ class PacksView(ui.View):
     def __init__(self, app):
         self.app = app
         self.name = 'Sticker packs'
+        self.loading_icons = False
         self.background_color = 'white'
         self.tv = ui.TableView(flex='WH', row_height=64)
         self.tv.frame = self.bounds
@@ -2744,8 +2826,11 @@ class PacksView(ui.View):
         t0 = time.time()
         missing = [f for f in map(self.icon_path, list(self.app.packs))
                    if f and (f, 48) not in _thumbs]
-        for f in missing:
-            thumb(f, 48)
+        try:
+            for f in missing:
+                thumb(f, 48)
+        finally:
+            self.loading_icons = False
         if missing:
             log('%d pack icons in %.2f s' % (len(missing), time.time() - t0))
             self.refresh()
@@ -2775,7 +2860,8 @@ class PacksView(ui.View):
         self.tv.data_source = self.tv.delegate = ds
         self.tv.reload()
         self.empty.hidden = len(items) > 1
-        if missing:
+        if missing and not self.loading_icons:
+            self.loading_icons = True
             threading.Thread(target=self.load_icons, daemon=True).start()
 
     def row_tapped(self, ds):
@@ -2804,15 +2890,40 @@ class PacksView(ui.View):
 class App(object):
     def __init__(self):
         mark('rest of the script')
-        self.packs = load_packs()
-        mark('read %d packs' % len(self.packs))
-        self.inbox = load_inbox()
-        mark('read inbox of %d' % len(self.inbox['items']))
+        self.copying = needs_copy()
+        self.packs, self.inbox = [], {'items': []}
+        if not self.copying:
+            self.load()
         self.list = None
         self.list = PacksView(self)
         self.nav = ui.NavigationView(self.list)
         self.nav.tint_color = ACCENT
         mark('build screen')
+
+    def load(self):
+        self.packs = load_packs()
+        mark('read %d packs' % len(self.packs))
+        self.inbox = load_inbox()
+        mark('read inbox of %d' % len(self.inbox['items']))
+
+    @ui.in_background
+    def copy_then_load(self):
+        """First launch after the data moved out of iCloud. Buttons wait for it (same queue)."""
+        busy, error = Busy(self.list, 'Copying your stickers to this phone...'), None
+        try:
+            copy_from_icloud(busy.set)
+        except Exception as e:
+            log('copy failed: %r' % e)
+            error = str(e)
+            use_root(ICLOUD_ROOT)               # work from iCloud this time, try again next launch
+        try:
+            self.load()
+            self.refresh_list()
+        finally:
+            busy.close()
+        if error:
+            alert('Still using iCloud', error + '\n\nNothing was lost. The app works as before '
+                  '(slowly) and tries again next time you open it.')
 
     def refresh_list(self):
         if self.list:
@@ -2871,6 +2982,8 @@ class App(object):
 
     def run(self):
         self.nav.present('fullscreen')
+        if self.copying:
+            self.copy_then_load()
 
         def after():
             log_startup('show screen')

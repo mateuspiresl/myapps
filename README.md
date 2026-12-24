@@ -40,7 +40,7 @@ They live in a `myapps` folder in Pythonista's iCloud that mirrors `apps/`, with
 myapps/                      (Pythonista iCloud)
   update_apps.py
   .app_backups/
-  sticker-packs/sticker_packs.py   (plus its data folder)
+  sticker-packs/sticker_packs.py   (its data is in local storage, see its header)
 ```
 
 - **New phone:** put `update_apps.py` in `myapps/` and run it. It installs everything else.
