@@ -127,13 +127,17 @@ HOW IT WORKS (main pieces)
               sticker_cell and inbox_cell.
 
 OPTIMIZATIONS AND WHY (keep them)
-  - Animated quality: encode ~5 sample frames per quality step to predict the size,
-    then one full pass; encodes are cached per frame and quality. Re-encoding every
-    frame for each quality made it 2-3x slower. Typical: 0.5-0.6 s per frame on the
-    phone, almost all in libwebp. Frame handoff uses PNG compress_level=1.
+  - Animated speed: frames are encoded in up to 4 workers at once (one per core; the page
+    itself takes over if workers fail), with libwebp method 2 and no alpha filtering: 2-3x
+    faster than method 3 for ~0.3 dB. The size at each quality is predicted from 8 sample
+    frames, and the first guess jumps straight to a likely quality; encodes are cached per
+    frame and quality. Frame handoff uses PNG compress_level=1.
+    A 512 px frame takes ~12 ms on one desktop core. The log line of each animation has the
+    ms per encode, the workers and a "js test": under ~50 ms the web view compiles its
+    code, 100+ ms that it only interprets it, which makes everything 10x slower or worse.
   - Memory: iOS closes Pythonista without a traceback when memory runs out (random
     crashes mid-encode). So frames stay as PNG data URLs in the encoder page and are
-    decoded one at a time; the encoder page reloads before each animation (wasm
+    decoded one per worker; the encoder page reloads every 5 animations (wasm
     memory only grows); sticker_frames is lazy, so Python holds one full-size frame at a
     time; grid animations are small copies (make_preview: 180 px, about 10 fps), only for
     cells on screen.
@@ -1097,9 +1101,9 @@ use_delta_palette:0,use_sharp_yuv:0};
 try{
   const simd=WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11]));
   const base='https://cdn.jsdelivr.net/npm/@jsquash/webp@1.5.0/codec/enc/';
-  let factory;
-  try{factory=(await import(base+(simd?'webp_enc_simd.js':'webp_enc.js'))).default}
-  catch(e){factory=(await import(base+'webp_enc.js')).default}
+  let factory,encURL=base+(simd?'webp_enc_simd.js':'webp_enc.js');
+  try{factory=(await import(encURL)).default}
+  catch(e){encURL=base+'webp_enc.js';factory=(await import(encURL)).default}
   const mod=await factory({noInitialRun:true});
   window.__simd=simd;
   const b64=u=>{let s='';for(let i=0;i<u.length;i+=0x8000)s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));return btoa(s)};
@@ -1125,24 +1129,83 @@ try{
   const pixels=async src=>{const img=new Image();img.src=src;await img.decode();
     cv.width=img.naturalWidth;cv.height=img.naturalHeight;cx.clearRect(0,0,cv.width,cv.height);
     cx.drawImage(img,0,0);return cx.getImageData(0,0,cv.width,cv.height)};
-  const enc1=async(src,q)=>{const f=await pixels(src);
-    const r=mod.encode(f.data,f.width,f.height,{...OPTS,method:3,quality:q});
+  // Animated frames: method 2 is 2-3x faster than 3 for ~0.3 dB; alpha is lossless either way
+  const ANIM_OPTS={...OPTS,method:2,alpha_filtering:0};
+  const encodeHere=(f,q)=>{const t=performance.now();
+    const r=mod.encode(f.data,f.width,f.height,{...ANIM_OPTS,quality:q});
     if(!r)throw new Error('encoding failed');
-    return new Uint8Array(r.buffer,r.byteOffset,r.byteLength).slice()};
+    return {u:new Uint8Array(r.buffer,r.byteOffset,r.byteLength).slice(),ms:performance.now()-t}};
+  // Workers: each has its own copy of the encoder on another core. The page decodes the PNGs.
+  // They are classic workers, with the encoder's module text turned into a plain script and its
+  // wasm handed over: module workers don't start from a page without an address, like this one.
+  const WORKER=`let mod;self.onmessage=async e=>{const d=e.data;try{
+    if(d.wasm){mod=await Module({noInitialRun:true,wasmBinary:d.wasm});self.postMessage({ok:1});return}
+    const t=performance.now(),r=mod.encode(new Uint8ClampedArray(d.buf),d.w,d.h,d.opts);
+    if(!r)throw new Error('encoding failed');
+    const u=new Uint8Array(r.buffer,r.byteOffset,r.byteLength).slice();
+    self.postMessage({u:u,ms:performance.now()-t},[u.buffer]);
+  }catch(x){self.postMessage({err:String(x)})}}`;
+  const ask=(w,msg,moved,limit)=>new Promise((res,rej)=>{
+    const t=setTimeout(()=>rej(new Error('worker timed out')),limit);
+    w.onmessage=e=>{clearTimeout(t);e.data.err?rej(new Error(e.data.err)):res(e.data)};
+    w.onerror=e=>{clearTimeout(t);rej(new Error(e.message||'worker error'))};
+    w.postMessage(msg,moved||[])});
+  let pool=null;window.__poolErr='';
+  const getPool=()=>pool||(pool=(async()=>{
+    const n=Math.min(4,navigator.hardwareConcurrency||4),out=[];
+    let url,wasm;
+    try{
+      const get=async u=>{const a=await fetch(u);if(!a.ok)throw new Error(u+' '+a.status);return a};
+      const glue=(await (await get(encURL)).text()).replace(/import\.meta\.url/g,'self.__encURL')
+        .replace(/export default Module;?/,'');
+      wasm=await (await get(encURL.replace(/js$/,'wasm'))).arrayBuffer();
+      url=URL.createObjectURL(new Blob(['self.__encURL='+JSON.stringify(encURL)+';\n',glue+'\n'+WORKER],{type:'text/javascript'}));
+    }catch(e){window.__poolErr=String(e);return out}
+    await Promise.all(Array.from({length:n},async()=>{let w;
+      try{w=new Worker(url);await ask(w,{wasm:wasm},[],20000);out.push(w)}
+      catch(e){window.__poolErr=String(e);if(w)w.terminate()}}));
+    return out})());
+  // how fast plain JavaScript runs here: a few ms when compiled, 100+ ms when only interpreted
+  const jsSpeed=()=>{const t=performance.now();let x=1;for(let i=0;i<5e6;i++)x=(x*31+i)|0;
+    window.__x=x;return performance.now()-t};
+  // bytes of a quality compared with quality 80, to guess where in the ladder to start
+  const REL={80:1,65:.84,50:.74,40:.68,35:.65,30:.62,25:.59,20:.55};
   window.__anim=(id,tries,max)=>{(async()=>{try{
-    const F=window.__frames,t0=Date.now();let full=0,sampled=0;const done=new Map();
-    const get=async(i,q)=>{const key=i+':'+q;if(!done.has(key))done.set(key,await enc1(F[i],q));return done.get(key)};
-    for(const [q,idx] of tries){
-      // estimate from up to 5 evenly spaced frames before paying for a full pass
-      const k=Math.min(5,idx.length),pick=[];
+    const F=window.__frames,t0=Date.now(),done=new Map();
+    let full=0,encMs=0,count=0,ws=await getPool();
+    const poolMs=Date.now()-t0;
+    // encode frames idx at quality q on every worker; stops early when over budget bytes
+    const run=async(idx,q,budget)=>{
+      const todo=idx.filter(i=>!done.has(i+':'+q));let next=0,total=0;
+      for(const i of idx){const u=done.get(i+':'+q);if(u)total+=u.length+24}
+      const lane=async w=>{while(next<todo.length&&total<=budget){
+        const i=todo[next++],f=await pixels(F[i]);let r;
+        if(w)try{r=await ask(w,{buf:f.data.buffer,w:f.width,h:f.height,opts:{...ANIM_OPTS,quality:q}},
+            [f.data.buffer],60000)}
+          catch(e){window.__poolErr=String(e);w.terminate();ws=ws.filter(o=>o!==w);w=null}
+        if(!r)r=encodeHere(f.data.length?f:await pixels(F[i]),q);
+        done.set(i+':'+q,r.u);total+=r.u.length+24;encMs+=r.ms;count++}};
+      await Promise.all((ws.length?ws:[null]).map(lane));
+      return total};
+    // predicted size of one rung of the ladder, from up to 8 evenly spaced frames
+    const guess=async([q,idx])=>{const k=Math.min(8,idx.length),pick=[];
       for(let j=0;j<k;j++)pick.push(idx[Math.floor(j*idx.length/k)]);
-      let sz=0;for(const i of pick){sz+=(await get(i,q)).length+24;sampled++}
-      if(sz/k*idx.length>max*0.92)continue;
-      const out=[];let total=0;full++;
-      for(const i of idx){const u=await get(i,q);out.push(u);total+=u.length+24;if(total>max)break}
-      if(total<=max){window.__res[id]='ok:'+JSON.stringify({keep:idx,q:q,full:full,sampled:sampled,
-          ms:Date.now()-t0,simd:window.__simd,frames:out.map(b64)});
-        window.__frames=[];return;}
+      return await run(pick,q,Infinity)/k*idx.length};
+    const fits=max*0.92,[q0,all]=tries[0],first=await guess(tries[0]);
+    let n=0;
+    if(first>fits){n=1;
+      while(n<tries.length-1&&first*(REL[tries[n][0]]||1)*tries[n][1].length/all.length>fits)n++;
+      while(n>1&&await guess(tries[n-1])<=fits)n--}       // guessed too low: go back up
+    for(;n<tries.length;n++){
+      const [q,idx]=tries[n];
+      if(n&&await guess(tries[n])>fits)continue;
+      full++;
+      if(await run(idx,q,max)>max)continue;
+      const out=idx.map(i=>done.get(i+':'+q));
+      window.__res[id]='ok:'+JSON.stringify({keep:idx,q:q,full:full,encodes:count,
+          enc_ms:Math.round(encMs/count),workers:ws.length,pool_ms:poolMs,pool_err:window.__poolErr,
+          js_ms:Math.round(Math.min(jsSpeed(),jsSpeed(),jsSpeed())),ms:Date.now()-t0,simd:window.__simd,frames:out.map(b64)});
+      window.__frames=[];return;
     }
     window.__frames=[];window.__res[id]='big:';
   }catch(e){window.__frames=[];window.__res[id]='err:'+e}})();return 1};
@@ -1191,6 +1254,7 @@ class WebEncoder(object):
         parent.add_subview(self.v)
         self.n = 0
         self.anims = 0
+        self.busy = False                # an animation started and didn't finish
         self.reload()
 
     def reload(self):
@@ -1240,9 +1304,10 @@ class WebEncoder(object):
 
     def encode_frames(self, frames, max_bytes):
         """Returns (list of single-frame WebPs, indexes of the frames used)."""
-        if self.anims:                                # the encoder's memory only grows:
-            self.reload()                             # start every animation on a fresh page
-        self.anims += 1
+        if self.busy or (self.anims and self.anims % 5 == 0):
+            self.reload()                 # a stopped or failed job may still be running there;
+        self.anims += 1                   # and memory only grows, so a fresh page now and then
+        self.busy = True
         t_start = time.time()
         self.v.eval_js('window.__frames=[];window.__added=0;window.__frameErr=null;')
         count = 0
@@ -1278,12 +1343,14 @@ class WebEncoder(object):
                 self.v.eval_js('delete window.__res[%d]' % job)
                 kind, _, data = r.partition(':')
                 if kind == 'ok':
+                    self.busy = False
                     d = json.loads(data)
                     log('web encoder: encoded %d frames in %.1f s (quality %d, %d%% of frames, '
-                        '%d full pass, %d sample encodes, simd %s, %s)'
+                        '%d full pass, %d encodes of %d ms, %d workers ready in %d ms %s, '
+                        'simd %s, js test %d ms, %s)'
                         % (len(d['frames']), d['ms'] / 1000.0, d['q'],
-                           100 * len(d['keep']) // count,
-                           d['full'], d['sampled'], d['simd'], mem()))
+                           100 * len(d['keep']) // count, d['full'], d['encodes'], d['enc_ms'],
+                           d['workers'], d['pool_ms'], d['pool_err'], d['simd'], d['js_ms'], mem()))
                     return [base64.b64decode(x) for x in d['frames']], d['keep']
                 if kind == 'big':
                     raise ValueError('animated sticker is still over 500 KB at the lowest quality')
