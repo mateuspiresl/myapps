@@ -59,10 +59,13 @@ STORAGE (folder StickerPacks/ next to this script)
     WhatsApp identifier: id, plus _c<copy> after "Send as a new copy".
   _inbox/inbox.json    {items: [{key, file, added, animated, sound}], seen, dismissed, gifs, videos}
     seen stops re-downloads; gifs and videos force one re-fetch of pins stored as stills
-    by older syncs. _inbox/.previews/ holds small grid previews of GIFs.
+    by older syncs.
   settings.json        publisher, board_url
   debug.log            one line per risky step, flushed to disk (survives crashes);
-                       timing and peak-memory figures on encoding steps.
+                       timing and peak-memory figures on encoding steps; timings of
+                       startup, pack icons, grid loading and slow previews.
+  Outside that folder: ~/Library/Caches/StickerPacks holds the grid previews (max 200 MB,
+  local to the phone, safe to lose: they are made again when needed).
 
 WHATSAPP RULES THE CODE FOLLOWS (re-check https://raw.githubusercontent.com/
 WhatsApp/stickers/main/iOS/README.md when changing sending or encoding)
@@ -103,6 +106,10 @@ HOW IT WORKS (main pieces)
               with Pythonista's photos module (needs Full Access).
   UI          PacksView, PackView, InboxView, EditView + CropCanvas, GridWeb (web view
               grid, taps come back as app:// links), Busy overlay, choose() dialog.
+  Grid        GridWeb.render loads a page of empty cells. The page's want() names the images
+              to load next (visible stills, visible animations, other stills) and
+              GridWeb.load_images, on its own thread, answers with put(). Cells come from
+              sticker_cell and inbox_cell.
 
 OPTIMIZATIONS AND WHY (keep them)
   - Animated quality: encode ~5 sample frames per quality step to predict the size,
@@ -112,10 +119,16 @@ OPTIMIZATIONS AND WHY (keep them)
   - Memory: iOS closes Pythonista without a traceback when memory runs out (random
     crashes mid-encode). So frames stay as PNG data URLs in the encoder page and are
     decoded one at a time; the encoder page reloads before each animation (wasm
-    memory only grows); Python pops frames as it hands them over; grid GIFs are small
-    cached previews (gif_preview: 200 px, <=40 frames) loaded lazily.
+    memory only grows); Python pops frames as it hands them over; grid
+    animations are small copies (make_preview: 180 px, <=30 frames), only for cells on screen.
+  - Startup reads only pack.json files, inbox.json and one folder listing; icons follow
+    after the list shows. No sticker file is read before that.
+  - Grids never read files on the main thread or put all images in the page's HTML: with many
+    animated stickers that was tens of MB per open, and again after every change.
+  - The still of an animated sticker is its first WebP frame cut out of the file
+    (still_bytes), with no decoding. Inbox stills and all animations are cached on disk.
   - Long clips keep their speed: frames are merged, never sped up; 12 fps target.
-  - Inbox stills are shrunk to 1024 px on sync and to 300 px previews for the grid.
+  - Inbox stills are shrunk to 1024 px on sync and to 300 px stills for the grid.
 
 TESTING OFF THE PHONE
   Load the script with Pythonista's modules stubbed (see the pythonista-apps skill),
@@ -130,6 +143,7 @@ import base64
 import ctypes
 import io
 import gc
+import hashlib
 import json
 import math
 import os
@@ -553,21 +567,50 @@ def move_sticker(p, st, q):
     q['stickers'].append(entry)
 
 
+def still_bytes(path):
+    """One frame of a sticker as a small WebP. Animated files (up to 500 KB) give their first
+    frame (a few KB) by copying its chunks: nothing is decoded and the rest isn't read."""
+    with open(path, 'rb') as f:
+        head = f.read(12)
+        if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+            while True:
+                h = f.read(8)
+                if len(h) < 8:
+                    break
+                size = struct.unpack('<I', h[4:])[0]
+                if h[:4] != b'ANMF':
+                    f.seek(size + (size & 1), 1)
+                    continue
+                frame = f.read(size)
+                w, hgt = frame[6:9], frame[9:12]             # 24-bit width-1, height-1
+                parts, pos = [], 16
+                while pos + 8 <= len(frame):
+                    n = struct.unpack('<I', frame[pos + 4:pos + 8])[0]
+                    parts.append((frame[pos:pos + 4], frame[pos + 8:pos + 8 + n]))
+                    pos += 8 + n + (n & 1)
+                body = b''.join(_chunk(c, d) for c, d in parts if c in (b'ALPH', b'VP8 ', b'VP8L'))
+                if any(c == b'ALPH' for c, _ in parts):
+                    body = _chunk(b'VP8X', bytes([0x10, 0, 0, 0]) + w + hgt) + body
+                return b'RIFF' + struct.pack('<I', len(body) + 4) + b'WEBP' + body
+        f.seek(0)
+        return f.read()
+
+
 _thumbs = {}
 
 
-def thumb(path, size=None):
+def thumb(path, size):
+    """Small ui.Image of a sticker for the packs list (kept in memory)."""
     key = (path, size)
     if key not in _thumbs:
         try:
-            with open(path, 'rb') as f:
-                img = ui.Image.from_data(f.read())
-        except Exception:
-            img = None
-        if img is not None and size:
+            img = ui.Image.from_data(still_bytes(path))
             with ui.ImageContext(size, size) as ctx:
                 img.draw(0, 0, size, size)
                 img = ctx.get_image()
+        except Exception as e:
+            log('icon failed for %s: %r' % (os.path.basename(path), e))
+            img = None
         _thumbs[key] = img
     return _thumbs[key]
 
@@ -1016,7 +1059,11 @@ def load_inbox():
     d.setdefault('dismissed', [])   # keys dismissed from the inbox
     d.setdefault('gifs', [])        # GIF pins already downloaded as animated GIFs
     d.setdefault('videos', [])      # video pins already imported as animation + sound
-    d['items'] = [it for it in d['items'] if os.path.exists(inbox_path(it))]
+    try:
+        there = set(os.listdir(INBOX_DIR))      # one listing, not one lookup per image
+    except OSError:
+        there = set()
+    d['items'] = [it for it in d['items'] if it['file'] in there]
     return d
 
 
@@ -1645,10 +1692,7 @@ class PackView(ui.View):
             badges = ['<div class="b star">\u2605</div>'] if i == p.get('tray', 0) else []
             if st.get('sound'):
                 badges.append('<div class="b snd">\U0001F50A</div>')
-            try:
-                cells.append((data_uri(sticker_path(p, st)), badges))
-            except OSError:
-                cells.append(('', badges))
+            cells.append(sticker_cell(p, st, badges))
         self.grid.render(cells, self.cols, self.selecting, self.sel,
                          empty='No stickers yet.<br>Tap Add stickers.')
         self.update_info()
@@ -1846,6 +1890,7 @@ body{margin:0;padding:10px;font:13px -apple-system,sans-serif;background:#fff}
 .c{position:relative;aspect-ratio:1/1;border-radius:10px;background:#efefef;overflow:hidden;
    box-shadow:inset 0 0 0 0 #25a35a;transition:box-shadow .1s}
 .c img{width:100%%;height:100%%;object-fit:contain;display:block}
+.c img:not([src]){visibility:hidden}
 body.sel .c.on{box-shadow:inset 0 0 0 4px #25a35a}
 .b{position:absolute;color:#fff;font-weight:700;text-align:center}
 .star{top:4px;right:4px;width:22px;height:22px;line-height:22px;border-radius:11px;background:#25a35a;font-size:13px}
@@ -1869,84 +1914,183 @@ document.querySelectorAll('.c').forEach(el=>el.addEventListener('click',()=>{
 window.setSelecting=on=>{document.body.classList.toggle('sel',on);if(!on)selected.clear();paint()};
 window.setSelected=a=>{selected=new Set(a);paint()};
 window.getSelected=()=>JSON.stringify([...selected]);
-let t;addEventListener('scroll',()=>{clearTimeout(t);t=setTimeout(()=>send('scroll/'+Math.round(scrollY)),300)});
+// Images arrive after the page shows. want() lists what to load next, visible cells first;
+// Python answers with put(). Animations play only on screen and are dropped when far away.
+const GEN=%(gen)d,ANIM=%(anims)s,cells=[...document.querySelectorAll('.c')],
+  imgs=cells.map(c=>c.querySelector('img')),still=imgs.map(m=>m.getAttribute('src')||''),
+  got=still.map(s=>s?1:0),live=still.map(()=>0);
+let last=Date.now();
+const plan=()=>{
+  const h=innerHeight,near=[],far=[],act=[];
+  cells.forEach((c,i)=>{
+    const r=c.getBoundingClientRect(),d=Math.max(0,-r.bottom,r.top-h);
+    if(!got[i])(d<=80?near:far).push([d,i]);
+    else if(ANIM[i]){
+      if(d<=80){if(!live[i])act.push([d,i])}
+      else if(d>h&&live[i]===1){live[i]=0;imgs[i].src=still[i]}
+    }});
+  const pick=(a,n)=>a.sort((x,y)=>x[0]-y[0]||x[1]-y[1]).slice(0,n).map(x=>x[1]);
+  if(near.length)return [0,pick(near,6)];
+  if(act.length)return [1,pick(act,1)];
+  return [0,pick(far,6)];
+};
+window.want=()=>{const [k,w]=plan();return JSON.stringify({gen:GEN,kind:k,cells:w})};
+window.put=(g,k,i,uri)=>{
+  if(g!==GEN)return 0;
+  last=Date.now();
+  if(k){live[i]=uri?1:2;if(uri)imgs[i].src=uri}
+  else{got[i]=1;still[i]=uri;if(uri)imgs[i].src=uri}
+  return 1;
+};
+let t;addEventListener('scroll',()=>{clearTimeout(t);t=setTimeout(()=>send('scroll/'+Math.round(scrollY)),150)});
+setTimeout(()=>send('need'),30);
+setInterval(()=>{if(Date.now()-last>2500&&plan()[1].length){last=Date.now();send('need')}},1000);
 paint();scrollTo(0,%(scroll)d);
 </script></body></html>"""
 
 
-def data_uri(path):
-    ext = path.rsplit('.', 1)[-1].lower()
-    mime = {'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png',
-            'gif': 'image/gif', 'webp': 'image/webp'}.get(ext, 'application/octet-stream')
+def to_uri(data):
+    mime = ('image/gif' if data[:4] == b'GIF8' else 'image/png' if data[:4] == b'\x89PNG'
+            else 'image/webp' if data[8:12] == b'WEBP' else 'image/jpeg')
+    return 'data:%s;base64,%s' % (mime, base64.b64encode(data).decode('ascii'))
+
+
+# Previews live in the app's own cache folder, not in iCloud next to the stickers. iOS may
+# empty it when storage is low; they are simply made again.
+CACHE = os.path.join(os.path.expanduser('~'), 'Library', 'Caches', 'StickerPacks')
+CACHE_MAX_BYTES = 200 * 1024 * 1024
+CELL_BG = (239, 239, 239)                # the grid cells' #efefef
+
+
+def cached(path, kind, make):
+    """Bytes of make(path), kept on disk until the file at path changes."""
+    st = os.stat(path)
+    key = '%s|%s|%d|%d' % (kind, os.path.relpath(path, ROOT), st.st_mtime_ns, st.st_size)
+    out = os.path.join(CACHE, hashlib.md5(key.encode('utf-8')).hexdigest())
+    try:
+        with open(out, 'rb') as f:
+            return f.read()
+    except OSError:
+        pass
+    t0 = time.time()
+    data = make(path)
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        with open(out + '.tmp', 'wb') as f:
+            f.write(data)
+        os.replace(out + '.tmp', out)
+    except OSError as e:
+        log('preview cache: %r' % e)
+    if time.time() - t0 > 0.5:
+        log('preview %s of %s: %d KB in %.1f s' % (kind, os.path.basename(path),
+                                                   len(data) // 1024, time.time() - t0))
+    return data
+
+
+def prune_cache():
+    """Drop the oldest previews when the cache grows too big, and the folder older versions used."""
+    shutil.rmtree(os.path.join(INBOX_DIR, '.previews'), ignore_errors=True)
+    try:
+        files = [os.path.join(CACHE, n) for n in os.listdir(CACHE)]
+        info = sorted((os.path.getmtime(f), os.path.getsize(f), f) for f in files)
+        total = sum(i[1] for i in info)
+        for _, size, f in info:
+            if total <= CACHE_MAX_BYTES:
+                break
+            os.remove(f)
+            total -= size
+    except OSError:
+        pass
+
+
+def make_still(path, size=300):
+    """A small first frame of an inbox image."""
     with open(path, 'rb') as f:
-        return 'data:%s;base64,%s' % (mime, base64.b64encode(f.read()).decode('ascii'))
+        img = open_image(f.read()).convert('RGBA')
+    img.thumbnail((size, size), Image.LANCZOS)
+    buf = io.BytesIO()
+    if img.split()[-1].getextrema()[0] < 255:
+        img.save(buf, 'PNG')
+    else:
+        img.convert('RGB').save(buf, 'JPEG', quality=82)
+    return buf.getvalue()
 
 
-_small = {}
-
-
-def gif_preview(path, size=200, max_frames=40):
-    """A small, short copy of a GIF for the grid (cached on disk): full-size 120-frame
-    GIFs in a web view take a lot of memory, which the encoder needs."""
-    folder = os.path.join(os.path.dirname(path), '.previews')
-    out = os.path.join(folder, os.path.basename(path))
-    if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(path):
-        return out
+def make_preview(path, rect=None, angle=0, size=180, max_frames=30, colors=64):
+    """A small, short copy of a GIF for the grid. rect and angle: a sticker's crop and rotation,
+    drawn with the sticker's margin so it lines up with its still."""
     img = Image.open(path)
     n = getattr(img, 'n_frames', 1)
     step = max(1, int(math.ceil(n / float(max_frames))))
     frames, durs = [], []
-    for i in range(0, n, step):
+    for i in range(n):
         img.seek(i)
+        d = int(img.info.get('duration') or 100)
+        d = d if d >= 20 else 100
+        if i % step:
+            durs[-1] += d
+            continue
+        durs.append(d)
         f = img.convert('RGBA')
-        f.thumbnail((size, size), Image.LANCZOS)
-        frames.append(f)
-        d = 0
-        for j in range(i, min(n, i + step)):
-            img.seek(j)
-            d += int(img.info.get('duration') or 100)
-        durs.append(max(20, d))
-    os.makedirs(folder, exist_ok=True)
-    frames[0].save(out, 'GIF', save_all=True, append_images=frames[1:], duration=durs,
-                   loop=0, disposal=2)
-    return out
+        if rect:
+            f = rotated(f, angle)
+            w, h = f.size
+            x0, y0 = int(round(rect[0] * w)), int(round(rect[1] * h))
+            f = f.crop((x0, y0, max(x0 + 1, int(round(rect[2] * w))),
+                        max(y0 + 1, int(round(rect[3] * h)))))
+            inner = size * (SIZE - 2 * MARGIN) / float(SIZE)
+            k = inner / max(f.size)
+            f = f.resize((max(1, int(round(f.width * k))), max(1, int(round(f.height * k)))),
+                         Image.BILINEAR)
+            page = Image.new('RGB', (size, size), CELL_BG)
+            page.paste(f, ((size - f.width) // 2, (size - f.height) // 2), f)
+        else:
+            f.thumbnail((size, size), Image.BILINEAR)
+            page = Image.new('RGB', f.size, CELL_BG)
+            page.paste(f, (0, 0), f)
+        frames.append(page.quantize(colors))
+    buf = io.BytesIO()
+    frames[0].save(buf, 'GIF', save_all=True, append_images=frames[1:], duration=durs, loop=0)
+    return buf.getvalue()
 
 
-def small_uri(path, size=300):
-    """Data URI for a grid cell: GIFs as small looping previews, stills shrunk once and cached."""
-    if path.lower().endswith('.gif'):
-        try:
-            return data_uri(gif_preview(path))
-        except Exception as e:
-            log('preview failed for %s: %r' % (os.path.basename(path), e))
-            return data_uri(path)
-    if path.lower().endswith('.webp'):
-        return data_uri(path)
-    key = (path, os.path.getmtime(path))
-    if key not in _small:
-        try:
-            with open(path, 'rb') as f:
-                img = open_image(f.read()).convert('RGBA')
-            img.thumbnail((size, size), Image.LANCZOS)
-            buf = io.BytesIO()
-            if img.split()[-1].getextrema()[0] < 255:
-                img.save(buf, 'PNG')
-                mime = 'image/png'
-            else:
-                img.convert('RGB').save(buf, 'JPEG', quality=82)
-                mime = 'image/jpeg'
-            _small[key] = 'data:%s;base64,%s' % (mime, base64.b64encode(buf.getvalue()).decode('ascii'))
-        except Exception:
-            _small[key] = data_uri(path)
-    return _small[key]
+_stills = {}                             # path -> data URI, so re-renders show at once
+
+
+def sticker_cell(p, st, badges):
+    path = sticker_path(p, st)
+    cell = {'path': path, 'badges': badges, 'still': lambda: still_bytes(path), 'anim': None}
+    if p.get('animated'):
+        src = st.get('src') or ''
+        if src.endswith('.gif'):
+            rect, angle = st.get('crop') or full_rect(), sticker_angle(st)
+            cell['anim'] = lambda: cached(os.path.join(pack_dir(p), src),
+                                          'anim %s %s' % (rect, angle),
+                                          lambda f: make_preview(f, rect, angle))
+        elif not src:                    # no original to shrink: play the sticker itself
+            cell['anim'] = lambda: read_bytes(path)
+    return cell
+
+
+def inbox_cell(path, badges):
+    return {'path': path, 'badges': badges, 'still': lambda: cached(path, 'still', make_still),
+            'anim': (lambda: cached(path, 'anim', make_preview)) if path.endswith('.gif') else None}
+
+
+def read_bytes(path):
+    with open(path, 'rb') as f:
+        return f.read()
 
 
 class GridWeb(ui.View):
-    """A grid of images in a web view. Taps and selection come back through app:// links."""
+    """A grid of images in a web view. The page shows at once with empty cells; a loader thread
+    then fills in what the page asks for. Taps and selection come back through app:// links."""
 
     def __init__(self, on_tap=None, on_select=None):
         self.on_tap, self.on_select = on_tap, on_select
         self.scroll = 0
+        self.gen, self.cells = 0, []
+        self.lock, self.loading = threading.Lock(), False
         self.wv = ui.WebView()
         self.wv.delegate = self
         self.wv.scales_page_to_fit = False
@@ -1956,15 +2100,58 @@ class GridWeb(ui.View):
         self.wv.frame = self.bounds
 
     def render(self, cells, cols, selecting=False, selected=(), empty=''):
-        """cells: list of (image data URI, [badge html]); selected: cell indices."""
-        html_cells = ''.join(
-            '<div class="c" data-i="%d"><img loading="lazy" decoding="async" src="%s">%s'
-            '<div class="b chk">\u2713</div></div>'
-            % (i, uri, ''.join(badges)) for i, (uri, badges) in enumerate(cells))
+        """cells: dicts from sticker_cell / inbox_cell; selected: cell indices."""
+        def html(i, c):
+            uri = _stills.get(c['path'])
+            return ('<div class="c" data-i="%d"><img decoding="async"%s>%s'
+                    '<div class="b chk">\u2713</div></div>'
+                    % (i, ' src="%s"' % uri if uri else '', ''.join(c['badges'])))
+        self.gen, self.cells = self.gen + 1, cells
         self.wv.load_html(GRID_HTML % {
-            'cols': cols, 'cells': html_cells, 'body': 'sel' if selecting else '',
+            'cols': cols, 'cells': ''.join(html(i, c) for i, c in enumerate(cells)),
+            'body': 'sel' if selecting else '', 'gen': self.gen,
+            'anims': json.dumps([1 if c['anim'] else 0 for c in cells]),
             'selected': json.dumps(sorted(selected)), 'scroll': int(self.scroll),
             'empty': '<div class="empty">%s</div>' % empty if (empty and not cells) else ''})
+
+    def wake(self):
+        """Start the loader thread unless it's running (the page asks again if one is missed)."""
+        with self.lock:
+            if self.loading:
+                return
+            self.loading = True
+        threading.Thread(target=self.load_images, daemon=True).start()
+
+    def load_images(self):
+        """Give the page the images it wants, a few at a time, until it wants nothing more.
+        Its own thread, so dialogs and actions (ui.in_background) never wait for it."""
+        t0, n = time.time(), 0
+        try:
+            while True:
+                gen, cells = self.gen, self.cells
+                want = json.loads(self.wv.eval_js('want()') or '{}')
+                if want.get('gen') != gen or not want.get('cells'):
+                    break
+                kind = want['kind']
+                for i in want['cells']:
+                    if gen != self.gen:
+                        break
+                    cell, uri = cells[i], ''
+                    try:
+                        uri = to_uri(cell['anim' if kind else 'still']())
+                        if not kind:
+                            _stills[cell['path']] = uri
+                    except Exception as e:
+                        log('grid image %s failed: %r' % (os.path.basename(cell['path']), e))
+                    self.wv.eval_js('put(%d,%d,%d,"%s")' % (gen, kind, i, uri))
+                    n += 1
+        except Exception as e:
+            log('grid loader stopped: %r' % e)
+        finally:
+            with self.lock:
+                self.loading = False
+        if n:
+            log('grid: %d images loaded in %.1f s' % (n, time.time() - t0))
 
     def webview_should_start_load(self, webview, url, nav_type):
         if not url.startswith('app://'):
@@ -1977,6 +2164,9 @@ class GridWeb(ui.View):
                 self.on_select(int(parts[1]), parts[2] == '1')
             elif parts[0] == 'scroll':
                 self.scroll = float(parts[1])
+                self.wake()                       # new cells came into view
+            elif parts[0] == 'need':
+                self.wake()
         except Exception as e:
             log('grid message %r failed: %r' % (url, e))
         return False
@@ -2344,10 +2534,7 @@ class InboxView(ui.View):
             badges = ['<div class="b gif">GIF</div>'] if it.get('animated') else []
             if it.get('sound'):
                 badges.append('<div class="b snd">\U0001F50A</div>')
-            try:
-                cells.append((small_uri(inbox_path(it)), badges))
-            except OSError:
-                cells.append(('', badges))
+            cells.append(inbox_cell(inbox_path(it), badges))
         chosen = [i for i, it in enumerate(items) if it['key'] in self.sel]
         self.grid.render(cells, self.cols, True, chosen,
                          empty='Nothing new.<br>Tap Sync to check your Pinterest board.')
@@ -2510,16 +2697,32 @@ class PacksView(ui.View):
                                    ui.ButtonItem(title='Sync', action=self.sync_tapped)]
         self.refresh()
 
+    def load_icons(self):
+        """Read the packs' icons after the list is on screen (background thread)."""
+        t0 = time.time()
+        missing = [f for f in map(self.icon_path, list(self.app.packs))
+                   if f and (f, 48) not in _thumbs]
+        for f in missing:
+            thumb(f, 48)
+        if missing:
+            log('%d pack icons in %.2f s' % (len(missing), time.time() - t0))
+            self.refresh()
+
+    def icon_path(self, p):
+        if not p['stickers']:
+            return None
+        t = p.get('tray', 0)
+        return sticker_path(p, p['stickers'][t if 0 <= t < len(p['stickers']) else 0])
+
     def refresh(self):
         n_inbox = len(self.app.inbox['items'])
         items = [{'title': '\U0001F4E5  Pinterest inbox' + (' (%d new)' % n_inbox if n_inbox else ''),
                   'accessory_type': 'disclosure_indicator'}]
+        missing = False
         for p in self.app.packs:
-            img = None
-            if p['stickers']:
-                t = p.get('tray', 0)
-                s = p['stickers'][t if 0 <= t < len(p['stickers']) else 0]
-                img = thumb(sticker_path(p, s), 48)
+            icon = self.icon_path(p)
+            missing = missing or bool(icon and (icon, 48) not in _thumbs)
+            img = _thumbs.get((icon, 48))
             n = len(p['stickers'])
             mark = '' if p.get('sent', -1) == p.get('edit', 0) else '  \u2022'
             kind = ' \u25b6' if p.get('animated') else ''
@@ -2530,6 +2733,8 @@ class PacksView(ui.View):
         self.tv.data_source = self.tv.delegate = ds
         self.tv.reload()
         self.empty.hidden = len(items) > 1
+        if missing:
+            threading.Thread(target=self.load_icons, daemon=True).start()
 
     def row_tapped(self, ds):
         if ds.selected_row == 0:
@@ -2556,8 +2761,11 @@ class PacksView(ui.View):
 
 class App(object):
     def __init__(self):
+        t0 = time.time()
         self.packs = load_packs()
         self.inbox = load_inbox()
+        log('start: %d packs, %d inbox images listed in %.2f s'
+            % (len(self.packs), len(self.inbox['items']), time.time() - t0))
         self.list = None
         self.list = PacksView(self)
         self.nav = ui.NavigationView(self.list)
@@ -2620,6 +2828,7 @@ class App(object):
 
     def run(self):
         self.nav.present('fullscreen')
+        threading.Thread(target=prune_cache, daemon=True).start()
 
 
 if __name__ == '__main__':
