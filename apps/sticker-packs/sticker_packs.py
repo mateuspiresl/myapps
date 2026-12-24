@@ -21,7 +21,10 @@ FEATURES
       (native iOS picker, multi-select, GIFs keep all frames) or Paste a copied
       cut-out (subject lifted in the Photos app, then Copy).
     - Send to WhatsApp. More: rename, change publisher, Send as a new copy
-      (new identifier, for when WhatsApp won't update a pack), delete pack.
+      (new identifier, for when WhatsApp won't update a pack), delete pack. Animated packs
+      also have Re-encode all: makes every GIF sticker again from its original with the
+      current encoder settings, with progress, time left and Stop. Stickers already made
+      with them are skipped, so a stopped or crashed run continues where it was.
     - Select: multi-select, then Move to... or Delete; All toggles everything.
     - Tap a sticker: Edit image, Change emoji (up to 3, for WhatsApp search),
       Move to another pack (same type only, or a new pack), Use as pack icon,
@@ -52,10 +55,11 @@ FEATURES
 STORAGE (Pythonista's local storage, ~/Documents/StickerPacksData/StickerPacks/; not in iCloud,
 where opening any file took over a second. A copy is kept there as a backup, see below)
   <pack_id>/pack.json  {id, name, publisher, animated, tray, edit, sent, copy, seq, created,
-                        stickers: [{file, src, crop, rot90, fine, emojis, sound}]}
+                        stickers: [{file, src, crop, rot90, fine, emojis, sound,
+                        enc}]}
     file: 512x512 WebP sent to WhatsApp. src: original (<n>_src.jpg/png/gif), crop is
     [x0, y0, x1, y1] as 0-1 fractions of the rotated original; rot90 (0-3) and fine
-    (degrees) give the rotation. sound: <n>_sound.opus. File names never repeat (seq),
+    (degrees) give the rotation. enc: the ENCODING an animated sticker was made with. sound: <n>_sound.opus. File names never repeat (seq),
     so cached thumbnails stay valid. "Sent" means sent == edit; changed() bumps edit.
     WhatsApp identifier: id, plus _c<copy> after "Send as a new copy".
   _inbox/inbox.json    {items: [{key, file, added, animated, sound}], seen, dismissed, gifs, videos}
@@ -103,7 +107,8 @@ HOW IT WORKS (main pieces)
   Animated    pick_frames (which frames to keep for a target fps), sticker_frames (<=10 s,
               about 15 fps, short clips up to 30 frames), ANIM_TRIES (quality, then
               share-of-frames ladder), mux_animated_webp (builds VP8X+ANIM+ANMF from single
-              frames), encode_animated.
+              frames), encode_animated, to_reencode, reencode_sticker. Raise ENCODING when a
+              change makes better stickers, so Re-encode all picks up the older ones.
   Encoding    Pillow here can't write WebP, so WebEncoder runs @jsquash/webp 1.5.0
               (libwebp in WebAssembly, SIMD build when supported) in a hidden web view,
               and opus-recorder 8.0.5 (libopus worker) for sounds.
@@ -222,6 +227,7 @@ MAX_ANIMATED_BYTES = 500 * 1024      # WhatsApp limit for animated stickers
 MAX_ANIM_MS = 10000                    # ... and 10 seconds
 ANIM_FPS = 15                          # frames per second aimed for in stickers and video pins
 SHORT_FRAMES = 30                      # short clips may go over ANIM_FPS, up to this many frames
+ENCODING = 2                           # version of the animated encoding, see to_reencode
 PREVIEW_FPS = 10                       # ... and in the grid's small copies
 MAX_SOUND_BYTES = 256 * 1024           # WhatsApp for iOS limit per sticker sound
 MAX_SOUND_S = 9.8                      # WhatsApp allows 10 s; stay just under
@@ -803,6 +809,35 @@ def encode_animated(enc, img, rect, angle):
     return data
 
 
+class Stopped(Exception):
+    """The user stopped a long job."""
+
+
+def to_reencode(p):
+    """Stickers of an animated pack that Re-encode all would make again: those with their
+    GIF kept, made before the current ENCODING."""
+    if not p.get('animated'):
+        return []
+    return [st for st in p['stickers']
+            if (st.get('src') or '').endswith('.gif') and st.get('enc', 0) < ENCODING]
+
+
+def reencode_sticker(p, st, enc):
+    """Make an animated sticker again from its original, same crop and rotation. The old file
+    goes only after pack.json names the new one, so a crash can't lose the sticker."""
+    data = encode_animated(enc, load_source(p, st), st.get('crop') or full_rect(), sticker_angle(st))
+    old = sticker_path(p, st)
+    fname = next_file(p)                         # new name: thumbnails refresh
+    with open(os.path.join(pack_dir(p), fname), 'wb') as f:
+        f.write(data)
+    st.update({'file': fname, 'enc': ENCODING})
+    changed(p)
+    try:
+        os.remove(old)
+    except OSError:
+        pass
+
+
 def add_sticker(p, img, crop, enc, idx, sound_path=None):
     """Encode an image into pack p (crop=True: centred square). Returns the new entry.
     Animated packs get animated stickers; a GIF added to a static pack uses its first frame.
@@ -823,6 +858,8 @@ def add_sticker(p, img, crop, enc, idx, sound_path=None):
     else:
         src_name = save_source(p, fname, still)
     entry = {'file': fname, 'src': src_name, 'crop': rect, 'emojis': [DEFAULT_EMOJI]}
+    if p.get('animated'):
+        entry['enc'] = ENCODING
     if sound_path and os.path.exists(sound_path):
         entry['sound'] = fname.rsplit('.', 1)[0] + '_sound.' + sound_path.rsplit('.', 1)[-1]
         shutil.copyfile(sound_path, os.path.join(pack_dir(p), entry['sound']))
@@ -853,7 +890,7 @@ def move_sticker(p, st, q):
         except OSError:
             pass
     if entry.get('src'):
-        for key in ('crop', 'rot90', 'fine'):
+        for key in ('crop', 'rot90', 'fine', 'enc'):
             if key in st:
                 entry[key] = st[key]
     if st.get('sound'):
@@ -1019,6 +1056,8 @@ def pillow_webp_ok():
 
 
 class PillowEncoder(object):
+    stopped = None
+
     def encode(self, img, idx):
         for q in (92, 85, 75, 65, 55, 45, 35, 25, 15):
             buf = io.BytesIO()
@@ -1142,6 +1181,8 @@ try{
 class WebEncoder(object):
     """libwebp (WebAssembly) running in a tiny, invisible web view."""
 
+    stopped = None                       # optional function: True ends encode_frames early
+
     def __init__(self, parent):
         self.parent = parent
         self.v = ui.WebView(frame=(0, 0, 4, 4))
@@ -1206,6 +1247,8 @@ class WebEncoder(object):
         self.v.eval_js('window.__frames=[];window.__added=0;window.__frameErr=null;')
         count = 0
         for f in frames:                              # a generator: one frame in memory at a time
+            if self.stopped and self.stopped():
+                raise Stopped()
             buf = io.BytesIO()
             f.save(buf, 'PNG', compress_level=1)     # fast: it's only a handoff
             del f
@@ -1228,6 +1271,8 @@ class WebEncoder(object):
         self.v.eval_js('window.__anim(%d, %s, %d)' % (job, json.dumps(anim_tries(count)), max_bytes))
         t0 = time.time()
         while True:
+            if self.stopped and self.stopped():
+                raise Stopped()
             r = self.v.eval_js('window.__res[%d]||""' % job)
             if r:
                 self.v.eval_js('delete window.__res[%d]' % job)
@@ -1808,13 +1853,22 @@ def make_button(title, action, filled=False):
 
 
 class Busy(object):
-    def __init__(self, parent, text):
+    def __init__(self, parent, text, on_stop=None):
         self.v = ui.View(frame=parent.bounds, flex='WH',
                          background_color=(0, 0, 0, 0.5))
         self.l = ui.Label(frame=(20, 0, parent.width - 40, parent.height), flex='WH',
                           alignment=ui.ALIGN_CENTER, number_of_lines=0,
                           text_color='white', font=('<system-bold>', 18), text=text)
         self.v.add_subview(self.l)
+        if on_stop:                              # on_stop runs on the main thread: keep it quick
+            def tapped(sender):
+                sender.enabled = False
+                sender.title = 'Stopping...'
+                on_stop()
+            b = make_button('Stop', tapped, filled=True)
+            b.frame = ((parent.width - 160) / 2, parent.height - 110, 160, 46)
+            b.flex = 'LRT'
+            self.v.add_subview(b)
         parent.add_subview(self.v)
 
     def set(self, text):
@@ -1823,6 +1877,14 @@ class Busy(object):
     def close(self):
         if self.v.superview:
             self.v.superview.remove_subview(self.v)
+
+
+def keep_awake(on):
+    """Stop the screen from locking during a long job (iOS suspends the app when it locks)."""
+    try:
+        console.set_idle_timer_disabled(on)
+    except Exception as e:
+        log('idle timer: %r' % e)
 
 
 def alert(title, message=''):
@@ -2072,8 +2134,12 @@ class PackView(ui.View):
     @ui.in_background
     def more_tapped(self, sender):
         p = self.pack
-        r = choose(p['name'], ['Rename pack', 'Change publisher',
-                               'Send as a new copy', 'Delete pack'])
+        r = choose(p['name'], ['Rename pack', 'Change publisher'] +
+                   (['Re-encode all'] if p.get('animated') else []) +
+                   ['Send as a new copy', 'Delete pack'])
+        if r == 'Re-encode all':
+            self.reencode_all()
+            return
         if r == 'Rename pack':
             name = ask_text('Pack name', 'Shown in WhatsApp', p['name'])
             if name:
@@ -2114,6 +2180,80 @@ class PackView(ui.View):
             self.navigation_view.pop_view()
             return
         self.reload()
+
+    def reencode_all(self):
+        """Runs on the background thread of more_tapped. Every sticker is saved as it's done."""
+        p, todo = self.pack, to_reencode(self.pack)
+        if not todo:
+            alert('Nothing to re-encode', 'Every GIF sticker in this pack already uses the '
+                  'current quality settings.')
+            return
+        n = len(todo)
+        try:
+            console.alert('Re-encode %d sticker%s?' % (n, '' if n == 1 else 's'),
+                          'Makes them again from their originals, for smoother motion. It can take '
+                          'a minute or more each. Keep Pythonista open; you can stop and '
+                          'continue later.', 'Re-encode')
+        except KeyboardInterrupt:
+            return
+        stop = threading.Event()
+        shown = self.on_screen
+
+        def left():                              # went back to the packs list
+            return shown and not self.on_screen
+
+        busy = Busy(self, 'Preparing encoder...', on_stop=stop.set)
+        buttons, self.right_button_items = self.right_button_items, []
+        scroll = self.grid.scroll
+        self.grid.render([], self.cols)              # frees the playing animations' memory
+        done, failed, t0 = 0, 0, time.time()
+        enc = error = None
+        try:
+            keep_awake(True)
+            enc = make_encoder(self)
+            enc.stopped = lambda: stop.is_set() or left()
+            for k, st in enumerate(todo, 1):
+                if enc.stopped():
+                    break
+                eta = ''
+                if k > 1:
+                    mins = (time.time() - t0) / (k - 1) * (n - k + 1) / 60.0
+                    eta = '\nAbout %d min left' % math.ceil(mins)
+                busy.set('Re-encoding sticker %d of %d...%s' % (k, n, eta))
+                try:
+                    reencode_sticker(p, st, enc)
+                    done += 1
+                except Stopped:
+                    break
+                except Exception as e:               # the old sticker stays; go on
+                    failed += 1
+                    log('re-encode of %s failed: %r' % (st['file'], e))
+        except Exception as e:
+            error = e
+        finally:
+            log('re-encoded %d of %d (%d failed) in %.0f s: %r'
+                % (done, n, failed, time.time() - t0, error))
+            keep_awake(False)
+            if enc:
+                enc.close()
+            busy.close()
+            self.right_button_items = buttons
+            self.grid.scroll = scroll
+            if left():
+                self.app.refresh_list()
+            else:
+                self.reload()
+        if error:
+            alert('Could not re-encode', str(error))
+        elif not left():
+            text = '%d of %d done.' % (done, n)
+            if failed:
+                text += ' %d failed and stayed as they were.' % failed
+            if done + failed < n:
+                text += ' Choose Re-encode all again to continue.'
+            if done:
+                text += ' Send the pack to update it in WhatsApp.'
+            alert('Stopped' if done + failed < n else 'Finished', text)
 
     # ---- sticker menu ----
     @ui.in_background
@@ -2765,6 +2905,8 @@ class EditView(ui.View):
                 pass
             st.update({'file': fname, 'src': new_src, 'crop': rect,
                        'rot90': self.rot90, 'fine': self.fine})
+            if p.get('animated'):
+                st['enc'] = ENCODING
             changed(p)
             log('edited sticker %d -> %s' % (self.idx, fname))
         except Exception as e:
