@@ -91,8 +91,8 @@
   (custom icon). Relaunching works without restarting Pythonista.
 - Don't use `pythonista3://?exec=<code>`: it runs a frozen copy, and `__file__` (and with it the
   data folder) breaks.
-- Updating: the **Update Apps** script (`apps/pythonista-updater/update_apps.py`) compares the apps
-  in its `APPS` table with the repo's `main` branch by git blob hash, lets the user update all or
-  some, and keeps backups. Keep script names stable so
+- Updating: the **Update Apps** script (`apps/pythonista-updater/update_apps.py`) finds the apps in
+  the repo (folders under `apps/` with a `pythonista.json`), compares their files with `main` by git
+  blob hash, lets the user update all or some, and keeps backups. Keep script names stable so
   shortcuts and data folders keep working. A script that isn't on the phone yet is imported once
   from a file sent in the chat.

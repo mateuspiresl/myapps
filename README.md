@@ -44,8 +44,10 @@ myapps/                      (Pythonista iCloud)
 
 - **New phone:** put `update_apps.py` in `myapps/` and run it. It installs everything else.
 - **Updates:** run **Update Apps** (`pythonista3://myapps/update_apps.py?action=run&root=icloud`,
-  handy as a home-screen shortcut). It compares each app in its `APPS` table with `main` (by the file's git
-  hash), shows what changed and when, and updates all or the ones you choose, keeping backups.
-  It lists itself too. When adding a Pythonista app, add it to `APPS`
-  (`apps/<app>/<file>` → `<app>/<file>`).
+  handy as a home-screen shortcut). It compares each app's files with `main` (by git hash), shows
+  what changed and when, and updates all or the ones you choose, keeping backups. It lists itself too.
+- **Which apps:** every folder under `apps/` with a `pythonista.json` is a Pythonista app:
+  `{"name": "Shown name", "install_to": "<folder under myapps>"}` (both optional; `install_to`
+  defaults to the folder name). Its other files install to `myapps/<folder>/`. Adding an app to the
+  repo is all it takes; the updater finds it.
 - Details and lessons: `.claude/skills/pythonista/`.

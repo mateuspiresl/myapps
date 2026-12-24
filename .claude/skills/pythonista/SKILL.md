@@ -21,8 +21,9 @@ If Mateus edited an app on his phone, ask for his file and commit it first, then
   clone it.
 - **Phone layout:** Pythonista's iCloud has a `myapps/` folder mirroring `apps/`
   (`myapps/<app>/<script>.py`, each app's data next to it), with `myapps/update_apps.py` on top.
-- **Phone updates:** the **Update Apps** script (`apps/pythonista-updater/update_apps.py`)
-  shows which apps in its `APPS` table differ from `main` and updates all or the chosen ones. A new Pythonista app needs a line
+- **Phone updates:** the **Update Apps** script (`apps/pythonista-updater/update_apps.py`) finds
+  every folder under `apps/` that has a `pythonista.json`, shows which differ from `main` and
+  updates all or the chosen ones. A new Pythonista app needs a line
   there, plus a row in the README's app table.
 
 ## Working on an app
@@ -50,7 +51,8 @@ If Mateus edited an app on his phone, ask for his file and commit it first, then
    optimizations. It's documentation, not a change log: no dates, versions or before/after notes.
 7. **Deliver:** commit and push following the repo's README (it says whether changes go
    straight to `main` or through a pull request). Mateus then runs **Update Apps** on the phone.
-   A new Pythonista app needs only its line in the updater's `APPS`; Update Apps installs it.
+   A new Pythonista app needs a `pythonista.json` in its folder (`{"name": "..."}`) and a row in
+   the README's app table; Update Apps then finds and installs it.
    - **If a previous run got stuck:** force-quit Pythonista first.
    - **In your message:** say in a few lines what changed, how to try it, and what's untested.
    - **When something fails:** ask for the last lines of the app's log, or a screenshot of the
