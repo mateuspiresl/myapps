@@ -1,15 +1,26 @@
 """
 Update Apps: see which of my Pythonista apps have new versions on GitHub and update them.
 
-Run it from Pythonista or a home-screen shortcut (Shortcuts app > Open URLs >
-pythonista3://update_apps.py?action=run).
+Where it lives: at the top of a "myapps" folder in Pythonista's iCloud, which mirrors the
+repo's apps/ folder. Each app goes in its own subfolder, and keeps its data there too:
+
+    myapps/                     (iCloud)
+        update_apps.py          this script
+        .app_backups/           replaced versions
+        sticker-packs/sticker_packs.py
+        <app-name>/<script>.py  ...
+
+To set up a phone, put this script in myapps/ and run it: it installs the apps.
+Home-screen shortcut: Shortcuts app > Open URLs >
+pythonista3://myapps/update_apps.py?action=run&root=icloud
 
 What it does
   - Checks every app in APPS against the repo's main branch and shows each one's state:
     up to date, update available (with when it last changed and that commit's message),
     not on the phone yet, or missing from the repo.
   - When something differs: "Update all", or "Choose..." to tick the apps to update.
-  - Replaced files go to .app_backups/<name>.<date-time> next to this script.
+  - Missing folders are created. Replaced files go to .app_backups/ (folder separators in the
+    name become "__", plus the date and time).
   - It lists itself like any app, so it can update itself (the new version runs next time).
 
 How "needs an update" is decided
@@ -22,7 +33,8 @@ Network (public repo, no token): 1 request for the tree, 1 per differing app for
 commit, 1 per update for the file (GitHub's contents API, not raw.githubusercontent.com, whose
 cache can lag a few minutes after a merge). Downloads are checked against the expected hash.
 
-Adding an app: add a line to APPS (repo path -> local file name next to this script).
+Adding an app: add a line to APPS (repo path -> local path, relative to this script's folder;
+by convention apps/<app>/<file> -> <app>/<file>).
 Keep this header in step with the code; it is documentation, not a change log.
 """
 import datetime
@@ -36,8 +48,8 @@ import requests
 
 REPO = 'mateuspiresl/myapps'
 BRANCH = 'main'
-APPS = {                            # repo path -> local file (next to this script)
-    'apps/sticker-packs/sticker_packs.py': 'sticker_packs.py',
+APPS = {                            # repo path -> local path, relative to this script's folder
+    'apps/sticker-packs/sticker_packs.py': 'sticker-packs/sticker_packs.py',
     'apps/pythonista-updater/update_apps.py': 'update_apps.py',
 }
 
@@ -129,9 +141,11 @@ def download(a):
 def install(a):
     data = download(a)
     local = os.path.join(HERE, a['name'])
+    os.makedirs(os.path.dirname(local), exist_ok=True)
     if os.path.exists(local):
         os.makedirs(BACKUPS, exist_ok=True)
-        os.replace(local, os.path.join(BACKUPS, '%s.%s' % (a['name'], time.strftime('%Y%m%d-%H%M%S'))))
+        backup = '%s.%s' % (a['name'].replace('/', '__'), time.strftime('%Y%m%d-%H%M%S'))
+        os.replace(local, os.path.join(BACKUPS, backup))
     tmp = local + '.tmp'
     with open(tmp, 'wb') as f:
         f.write(data)

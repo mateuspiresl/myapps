@@ -44,9 +44,10 @@ FEATURES
     - Checks 3-30 stickers, builds the 96 px tray icon from the starred sticker,
       puts the pack on the pasteboard and opens whatsapp://stickerPack.
   Launching
-    - Home-screen icon: Shortcuts app > Open URLs >
-      pythonista3://sticker_packs.py?action=run (add &root=icloud if the script is in
-      iCloud). Not an ?exec= URL: that freezes a copy and breaks __file__.
+    - Lives in Pythonista's iCloud at myapps/sticker-packs/ (installed and updated by
+      Update Apps). Home-screen icon: Shortcuts app > Open URLs >
+      pythonista3://myapps/sticker-packs/sticker_packs.py?action=run&root=icloud
+      Not an ?exec= URL: that freezes a copy and breaks __file__.
 
 STORAGE (folder StickerPacks/ next to this script)
   <pack_id>/pack.json  {id, name, publisher, animated, tray, edit, sent, copy, seq, created,

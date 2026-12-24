@@ -33,10 +33,19 @@ Add a row when you add an app.
 
 ## Pythonista apps on the phone
 
-- **First install:** import the script once (open the file in the Claude app, Share → Run Pythonista
-  Script → import), including `update_apps.py`.
-- **Updates:** run **Update Apps** (`pythonista3://update_apps.py?action=run`, handy as a
-  home-screen shortcut). It compares each app in its `APPS` table with `main` (by the file's git
+They live in a `myapps` folder in Pythonista's iCloud that mirrors `apps/`, with the updater on top:
+
+```
+myapps/                      (Pythonista iCloud)
+  update_apps.py
+  .app_backups/
+  sticker-packs/sticker_packs.py   (plus its data folder)
+```
+
+- **New phone:** put `update_apps.py` in `myapps/` and run it. It installs everything else.
+- **Updates:** run **Update Apps** (`pythonista3://myapps/update_apps.py?action=run&root=icloud`,
+  handy as a home-screen shortcut). It compares each app in its `APPS` table with `main` (by the file's git
   hash), shows what changed and when, and updates all or the ones you choose, keeping backups.
-  It lists itself too. When adding a Pythonista app, add it to `APPS`.
+  It lists itself too. When adding a Pythonista app, add it to `APPS`
+  (`apps/<app>/<file>` → `<app>/<file>`).
 - Details and lessons: `.claude/skills/pythonista/`.
