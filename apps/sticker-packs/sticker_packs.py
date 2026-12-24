@@ -50,7 +50,7 @@ FEATURES
       Not an ?exec= URL: that freezes a copy and breaks __file__.
 
 STORAGE (Pythonista's local storage, ~/Documents/StickerPacksData/StickerPacks/; not in iCloud,
-where opening any file took over a second)
+where opening any file took over a second. A copy is kept there as a backup, see below)
   <pack_id>/pack.json  {id, name, publisher, animated, tray, edit, sent, copy, seq, created,
                         stickers: [{file, src, crop, rot90, fine, emojis, sound}]}
     file: 512x512 WebP sent to WhatsApp. src: original (<n>_src.jpg/png/gif), crop is
@@ -67,9 +67,12 @@ where opening any file took over a second)
                        every startup step, pack icons, grid loading and slow previews.
   ../debug.log and ../previews/ sit one level up, in StickerPacksData/. previews/ holds the
   grid previews (max 200 MB, safe to delete: they are made again when needed).
-  If there is a StickerPacks/ folder next to the script (iCloud) and no local one, the first
-  launch copies it (copy_from_icloud) and leaves the original alone. It is not used or updated
-  after that.
+  iCloud backup: StickerPacks/ next to the script (in iCloud) is kept as a copy of the local
+  data by the Backup class, a few seconds after each change and at launch. One way, local to
+  iCloud: edits made there are not read. Its state shows under the packs list;
+  ../backed_up.json remembers what was copied. For one phone: a second device would overwrite it.
+  Restore: with no local data (new phone, Pythonista reinstalled), the first launch copies the
+  iCloud folder back (copy_from_icloud).
 
 WHATSAPP RULES THE CODE FOLLOWS (re-check https://raw.githubusercontent.com/
 WhatsApp/stickers/main/iOS/README.md when changing sending or encoding)
@@ -197,11 +200,13 @@ class LazyRequests(object):
 requests = LazyRequests()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ICLOUD_ROOT = os.path.join(HERE, 'StickerPacks')     # where the data was before; only copied from
+ICLOUD_ROOT = os.path.join(HERE, 'StickerPacks')     # the backup copy, see Backup
 BASE = os.path.join(os.path.expanduser('~'), 'Documents', 'StickerPacksData')   # on the phone
 LOCAL_ROOT = os.path.join(BASE, 'StickerPacks')
 LOG = os.path.join(BASE, 'debug.log')
 CACHE = os.path.join(BASE, 'previews')
+BACKED_UP = os.path.join(BASE, 'backed_up.json')     # {file: [size, mtime]} as last copied to iCloud
+IN_ICLOUD = 'Mobile Documents' in HERE               # iOS keeps every iCloud Drive folder there
 SIZE = 512
 MARGIN = 16                       # WhatsApp recommends a 16 px transparent margin
 MAX_STICKER_BYTES = 100 * 1024
@@ -292,6 +297,7 @@ def save_setting(key, value):
     s[key] = value
     os.makedirs(ROOT, exist_ok=True)
     write_json(SETTINGS, s)
+    backup.soon()
 
 
 def needs_copy():
@@ -360,6 +366,116 @@ def copy_from_icloud(progress):
     log('copy: done, %d files in %.1f s' % (len(names), time.time() - t0))
 
 
+class Backup(object):
+    """Keeps ICLOUD_ROOT a copy of the local data, on its own thread: writing there is slow.
+    One way only, local to iCloud. Copies what changed since the last time; removes a file
+    from iCloud only if this app put or matched it there and it's gone locally."""
+
+    def __init__(self):
+        self.lock, self.running, self.dirty = threading.Lock(), False, 0.0
+        self.text, self.on_text = '', None      # shown under the packs list
+
+    def say(self, text):
+        self.text = text
+        if self.on_text:
+            try:
+                self.on_text(text)
+            except Exception:
+                pass
+
+    def soon(self, wait=5):
+        """Back up once nothing has changed for `wait` seconds."""
+        if ROOT != LOCAL_ROOT:                  # working from iCloud itself
+            return
+        if not IN_ICLOUD:
+            self.say('No iCloud backup: the script is not in iCloud')
+            return
+        with self.lock:
+            self.dirty = time.time() + wait
+            if self.running:
+                return
+            self.running = True
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def work(self):
+        while True:
+            due = self.dirty
+            while time.time() < due:
+                time.sleep(0.5)
+                due = self.dirty
+            try:
+                self.run()
+            except Exception as e:
+                log('backup failed: %r' % e)
+                self.say('iCloud backup failed, will try again')
+            with self.lock:
+                if self.dirty == due:           # nothing changed meanwhile
+                    self.running = False
+                    return
+
+    def run(self):
+        t0 = time.time()
+        local = {}
+        for folder, _, files in os.walk(ROOT):
+            for f in files:
+                if not f.endswith('.tmp') and '_tmp.' not in f:
+                    full = os.path.join(folder, f)
+                    try:
+                        st = os.stat(full)
+                    except OSError:
+                        continue                # deleted just now
+                    local[os.path.relpath(full, ROOT)] = [st.st_size, st.st_mtime]
+        if not any(n.endswith('pack.json') for n in local):
+            log('backup: no packs here, iCloud left alone')
+            self.say('')
+            return
+        done = read_json(BACKED_UP, {})
+        todo = []
+        for n in local:
+            if done.get(n) == local[n]:
+                continue
+            if n not in done and not n.endswith('.json'):
+                try:                            # sticker file names never repeat: same size, same file
+                    if os.path.getsize(os.path.join(ICLOUD_ROOT, n)) == local[n][0]:
+                        done[n] = local[n]
+                        continue
+                except OSError:
+                    pass
+            todo.append(n)
+        todo.sort(key=lambda n: (n.endswith('.json'), n))   # a pack.json goes after its files
+        gone = [n for n in done if n not in local]
+        for k, n in enumerate(todo):
+            self.say('Backing up to iCloud, %d left' % (len(todo) - k))
+            dst = os.path.join(ICLOUD_ROOT, n)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            try:
+                shutil.copyfile(os.path.join(ROOT, n), dst + '.tmp')
+            except FileNotFoundError:
+                if os.path.exists(os.path.join(ROOT, n)):
+                    raise
+                continue                        # deleted meanwhile; the next round handles it
+            os.replace(dst + '.tmp', dst)
+            done[n] = local[n]
+            write_json(BACKED_UP, done)         # after every file: closing the app loses nothing
+        for n in gone:
+            try:
+                os.remove(os.path.join(ICLOUD_ROOT, n))
+            except FileNotFoundError:
+                pass
+            del done[n]
+            try:
+                os.rmdir(os.path.dirname(os.path.join(ICLOUD_ROOT, n)))   # only if now empty
+            except OSError:
+                pass
+        write_json(BACKED_UP, done)
+        if todo or gone:
+            log('backup: %d copied, %d removed in %.1f s' % (len(todo), len(gone), time.time() - t0))
+        self.say('Backed up to iCloud')
+
+
+backup = Backup()
+
+
 def pack_dir(p):
     return os.path.join(ROOT, p['id'])
 
@@ -388,6 +504,7 @@ def load_packs():
 def save_pack(p):
     os.makedirs(pack_dir(p), exist_ok=True)
     write_json(os.path.join(pack_dir(p), 'pack.json'), p)
+    backup.soon()
 
 
 def changed(p):
@@ -1195,6 +1312,7 @@ def load_inbox():
 def save_inbox(d):
     os.makedirs(INBOX_DIR, exist_ok=True)
     write_json(INBOX_JSON, d)
+    backup.soon()
 
 
 def inbox_path(it):
@@ -1935,6 +2053,7 @@ class PackView(ui.View):
             except KeyboardInterrupt:
                 return
             shutil.rmtree(pack_dir(p), ignore_errors=True)
+            backup.soon()
             self.app.packs.remove(p)
             self.app.refresh_list()
             self.navigation_view.pop_view()
@@ -2809,8 +2928,16 @@ class PacksView(ui.View):
         self.loading_icons = False
         self.background_color = 'white'
         self.tv = ui.TableView(flex='WH', row_height=64)
-        self.tv.frame = self.bounds
+        self.tv.frame = (0, 0, self.width, self.height - 44)
         self.add_subview(self.tv)
+        self.note = ui.Label(alignment=ui.ALIGN_CENTER, font=('<system>', 12), text_color='#888',
+                             flex='WT', text=backup.text)       # iCloud backup status
+        self.note.frame = (0, self.height - 42, self.width, 20)
+        self.add_subview(self.note)
+
+        def show(text):
+            self.note.text = text
+        backup.on_text = show
         self.empty = ui.Label(text='No packs yet.\nTap New to make one, or Sync to\nget images from Pinterest.',
                               number_of_lines=0, alignment=ui.ALIGN_CENTER,
                               text_color='#888', flex='WH')
@@ -2921,6 +3048,8 @@ class App(object):
             self.refresh_list()
         finally:
             busy.close()
+        if not error:
+            backup.soon()
         if error:
             alert('Still using iCloud', error + '\n\nNothing was lost. The app works as before '
                   '(slowly) and tries again next time you open it.')
@@ -2989,6 +3118,8 @@ class App(object):
             log_startup('show screen')
             time.sleep(3)                       # housekeeping stays out of the way
             prune_cache()
+            if not self.copying:
+                backup.soon(0)                  # finish what the last run didn't
         threading.Thread(target=after, daemon=True).start()
 
 
