@@ -36,7 +36,7 @@ FEATURES
     - Sync downloads only pins never seen before from the board (default
       https://www.pinterest.com/mateusplpl/stickers/, changeable under More).
       Images are kept at most 1024 px; GIFs stay animated (GIF badge); video
-      pins become a 12 fps GIF plus an Opus sound (speaker badge).
+      pins become a 15 fps GIF plus an Opus sound (speaker badge).
     - Tap to select, then Add to pack (pick a pack, then fit or crop) or Dismiss
       (never comes back). More: select all, clear selection, change board link,
       bring back dismissed images.
@@ -100,8 +100,9 @@ HOW IT WORKS (main pieces)
   Images      open_image (Pillow, else iOS decoding for WebP/HEIC; animated GIFs keep
               .sticker_raw), to_square, render_sticker, rotated, add_sticker,
               move_sticker, delete_sticker_files.
-  Animated    sticker_frames (<=10 s, 30-120 frames at 12 fps), ANIM_TRIES (quality and
-              frame-step ladder), mux_animated_webp (builds VP8X+ANIM+ANMF from single
+  Animated    pick_frames (which frames to keep for a target fps), sticker_frames (<=10 s,
+              about 15 fps, short clips up to 30 frames), ANIM_TRIES (quality, then
+              share-of-frames ladder), mux_animated_webp (builds VP8X+ANIM+ANMF from single
               frames), encode_animated.
   Encoding    Pillow here can't write WebP, so WebEncoder runs @jsquash/webp 1.5.0
               (libwebp in WebAssembly, SIMD build when supported) in a hidden web view,
@@ -128,8 +129,9 @@ OPTIMIZATIONS AND WHY (keep them)
   - Memory: iOS closes Pythonista without a traceback when memory runs out (random
     crashes mid-encode). So frames stay as PNG data URLs in the encoder page and are
     decoded one at a time; the encoder page reloads before each animation (wasm
-    memory only grows); Python pops frames as it hands them over; grid
-    animations are small copies (make_preview: 180 px, <=30 frames), only for cells on screen.
+    memory only grows); sticker_frames is lazy, so Python holds one full-size frame at a
+    time; grid animations are small copies (make_preview: 180 px, about 10 fps), only for
+    cells on screen.
   - Data stays in local storage: in iCloud every open() cost about 1.2 s, whatever the size.
   - Startup reads only pack.json files, inbox.json and one folder listing; icons follow
     after the list shows. No sticker file is read before that. requests is imported on
@@ -138,7 +140,11 @@ OPTIMIZATIONS AND WHY (keep them)
     animated stickers that was tens of MB per open, and again after every change.
   - The still of an animated sticker is its first WebP frame cut out of the file
     (still_bytes), with no decoding. Inbox stills and all animations are cached on disk.
-  - Long clips keep their speed: frames are merged, never sped up; 12 fps target.
+  - Clips keep their speed: a dropped frame's time goes to the frame before it. Frames are
+    chosen by time, not only every Nth: every 2nd frame of a clip just over the target
+    would halve its fps. Rates a little over the target stay whole, for even motion.
+  - To fit 500 KB, quality drops to 30 before any frame is dropped: smooth beats sharp.
+  - GIF times are in 1/100 s, so video GIFs mix 60 and 70 ms frames to stay at 15 fps.
   - Inbox stills are shrunk to 1024 px on sync and to 300 px stills for the grid.
 
 TESTING OFF THE PHONE
@@ -214,7 +220,9 @@ MARGIN = 16                       # WhatsApp recommends a 16 px transparent marg
 MAX_STICKER_BYTES = 100 * 1024
 MAX_ANIMATED_BYTES = 500 * 1024      # WhatsApp limit for animated stickers
 MAX_ANIM_MS = 10000                    # ... and 10 seconds
-MAX_ANIM_FPS = 12                      # frames kept per second of animation (30-120 frames)
+ANIM_FPS = 15                          # frames per second aimed for in stickers and video pins
+SHORT_FRAMES = 30                      # short clips may go over ANIM_FPS, up to this many frames
+PREVIEW_FPS = 10                       # ... and in the grid's small copies
 MAX_SOUND_BYTES = 256 * 1024           # WhatsApp for iOS limit per sticker sound
 MAX_SOUND_S = 9.8                      # WhatsApp allows 10 s; stay just under
 MIN_STICKERS, MAX_STICKERS = 3, 30
@@ -678,32 +686,60 @@ def is_animated(img):
     return bool(getattr(img, 'is_animated', False) and getattr(img, 'sticker_raw', None))
 
 
+def gif_ms(img):
+    """How long the current GIF frame shows, in ms."""
+    d = int(img.info.get('duration') or 100)
+    return d if d >= 20 else 100            # GIFs with 0-10 ms frames play at ~100 ms in browsers
+
+
+def pick_frames(durs, fps):
+    """Indexes of the frames to keep so the animation runs at about fps (never more frames
+    than it has). Every Nth frame when that lands near the target, else chosen by time."""
+    total = sum(durs)
+    if not total:
+        return list(range(len(durs)))
+    rate = len(durs) * 1000.0 / total
+    step = max(1, int(round(rate / fps)))
+    if rate <= fps * 1.25 or 0.9 <= rate / step / fps <= 1.25:
+        return list(range(0, len(durs), step))
+    keep, t, last = [], 0, -1
+    for i, d in enumerate(durs):
+        slot = int(t * fps / 1000.0 + 1e-6)
+        if slot > last:
+            keep.append(i)
+            last = slot
+        t += d
+    return keep
+
+
+def merge_durations(durs, keep):
+    """Durations of the kept frames: each also gets the time of the dropped ones after it."""
+    return [sum(durs[a:b]) for a, b in zip(keep, keep[1:] + [len(durs)])]
+
+
 def sticker_frames(img, rect, angle):
-    """512x512 frames with durations (ms) for an animated sticker.
-    GIFs: every frame, capped at 10 s and ~50 frames. Stills: two identical frames,
-    because an animated pack can't hold a non-animated sticker."""
+    """(frames, durations in ms) for an animated sticker. frames is a generator of 512x512
+    images: one is in memory at a time. GIFs: the first 10 s at about ANIM_FPS. Stills: two
+    identical frames, because an animated pack can't hold a non-animated sticker."""
     if not is_animated(img):
         f = render_sticker(rotated(img.convert('RGBA'), angle), rect)
-        return [f, f], [1000, 1000]
-    raw_frames, durs, total = [], [], 0
+        return iter([f, f]), [1000, 1000]
+    durs, total = [], 0
     for i in range(img.n_frames):
         img.seek(i)
-        d = int(img.info.get('duration') or 100)
-        d = d if d >= 20 else 100           # GIFs with 0-10 ms frames play at ~100 ms in browsers
-        if total + d > MAX_ANIM_MS:
+        d = gif_ms(img)
+        if durs and total + d > MAX_ANIM_MS:
             break
-        raw_frames.append(i)
-        durs.append(d)
+        durs.append(min(d, MAX_ANIM_MS))
         total += d
-    cap = int(min(120, max(30, total / 1000.0 * MAX_ANIM_FPS)))
-    step = max(1, int(math.ceil(len(raw_frames) / float(cap))))
-    frames, out_durs = [], []
-    for j in range(0, len(raw_frames), step):
-        img.seek(raw_frames[j])
-        frames.append(render_sticker(rotated(img.convert('RGBA'), angle), rect))
-        out_durs.append(sum(durs[j:j + step]))
-    img.seek(0)
-    return frames, out_durs
+    keep = pick_frames(durs, max(ANIM_FPS, SHORT_FRAMES * 1000.0 / total))
+
+    def render():
+        for i in keep:
+            img.seek(i)
+            yield render_sticker(rotated(img.convert('RGBA'), angle), rect)
+        img.seek(0)
+    return render(), merge_durations(durs, keep)
 
 
 def _riff_chunks(data):
@@ -742,23 +778,26 @@ def mux_animated_webp(frames, durations, w=SIZE, h=SIZE):
     return b'RIFF' + struct.pack('<I', len(payload)) + payload
 
 
-# quality, keep-every-Nth-frame: tried in order until the sticker fits in 500 KB
-ANIM_TRIES = [(80, 1), (65, 1), (50, 1), (65, 2), (50, 2), (40, 2),
-              (50, 3), (35, 3), (40, 4), (30, 4), (25, 6), (20, 8)]
+# (quality, share of the frames kept): tried in order until the sticker fits in 500 KB
+ANIM_TRIES = [(80, 1), (65, 1), (50, 1), (40, 1), (30, 1), (40, 0.67), (30, 0.67),
+              (40, 0.5), (30, 0.5), (35, 0.34), (25, 0.34), (30, 0.25), (25, 0.17), (20, 0.1)]
 
 
-def merge_durations(durs, step):
-    return [sum(durs[i:i + step]) for i in range(0, len(durs), step)]
+def anim_tries(count):
+    """ANIM_TRIES for a clip of count frames, as (quality, [frame indexes])."""
+    return [(q, [i for i in range(count) if i == 0 or int(i * r) > int((i - 1) * r)])
+            for q, r in ANIM_TRIES]
 
 
 def encode_animated(enc, img, rect, angle):
     t0 = time.time()
     frames, durs = sticker_frames(img, rect, angle)
-    log('animated: %d frames read and fitted in %.1f s' % (len(frames), time.time() - t0))
-    bits, step = enc.encode_frames(frames, MAX_ANIMATED_BYTES - 2048)
+    bits, keep = enc.encode_frames(frames, MAX_ANIMATED_BYTES - 2048)
     del frames
     gc.collect()
-    data = mux_animated_webp(bits, merge_durations(durs, step)[:len(bits)])
+    data = mux_animated_webp(bits, merge_durations(durs, keep))
+    log('animated: %d of %d frames, %.1f fps, %d KB in %.1f s'
+        % (len(keep), len(durs), len(keep) * 1000.0 / sum(durs), len(data) // 1024, time.time() - t0))
     if len(data) > MAX_ANIMATED_BYTES:
         raise ValueError('animated sticker is still over 500 KB')
     return data
@@ -989,18 +1028,19 @@ class PillowEncoder(object):
         raise ValueError('sticker is still over 100 KB at the lowest quality')
 
     def encode_frames(self, frames, max_bytes):
-        """Returns (list of single-frame WebPs, frame step used)."""
-        for q, step in ANIM_TRIES:
+        """Returns (list of single-frame WebPs, indexes of the frames used)."""
+        frames = list(frames)
+        for q, keep in anim_tries(len(frames)):
             out, total = [], 0
-            for f in frames[::step]:
+            for i in keep:
                 buf = io.BytesIO()
-                f.save(buf, 'WEBP', quality=q)
+                frames[i].save(buf, 'WEBP', quality=q)
                 out.append(buf.getvalue())
                 total += buf.tell() + 24
                 if total > max_bytes:
                     break
             if total <= max_bytes:
-                return out, step
+                return out, keep
         raise ValueError('animated sticker is still over 500 KB at the lowest quality')
 
     def close(self):
@@ -1053,8 +1093,7 @@ try{
   window.__anim=(id,tries,max)=>{(async()=>{try{
     const F=window.__frames,t0=Date.now();let full=0,sampled=0;const done=new Map();
     const get=async(i,q)=>{const key=i+':'+q;if(!done.has(key))done.set(key,await enc1(F[i],q));return done.get(key)};
-    for(const [q,step] of tries){
-      const idx=[];for(let i=0;i<F.length;i+=step)idx.push(i);
+    for(const [q,idx] of tries){
       // estimate from up to 5 evenly spaced frames before paying for a full pass
       const k=Math.min(5,idx.length),pick=[];
       for(let j=0;j<k;j++)pick.push(idx[Math.floor(j*idx.length/k)]);
@@ -1062,7 +1101,7 @@ try{
       if(sz/k*idx.length>max*0.92)continue;
       const out=[];let total=0;full++;
       for(const i of idx){const u=await get(i,q);out.push(u);total+=u.length+24;if(total>max)break}
-      if(total<=max){window.__res[id]='ok:'+JSON.stringify({step:step,q:q,full:full,sampled:sampled,
+      if(total<=max){window.__res[id]='ok:'+JSON.stringify({keep:idx,q:q,full:full,sampled:sampled,
           ms:Date.now()-t0,simd:window.__simd,frames:out.map(b64)});
         window.__frames=[];return;}
     }
@@ -1159,37 +1198,34 @@ class WebEncoder(object):
             time.sleep(0.15)
 
     def encode_frames(self, frames, max_bytes):
-        """Returns (list of single-frame WebPs, frame step used)."""
+        """Returns (list of single-frame WebPs, indexes of the frames used)."""
         if self.anims:                                # the encoder's memory only grows:
             self.reload()                             # start every animation on a fresh page
         self.anims += 1
         t_start = time.time()
-        count = len(frames)
         self.v.eval_js('window.__frames=[];window.__added=0;window.__frameErr=null;')
-        i = 0
-        while frames:                                 # pop: the caller's frames are freed as we go
-            f = frames.pop(0)
+        count = 0
+        for f in frames:                              # a generator: one frame in memory at a time
             buf = io.BytesIO()
             f.save(buf, 'PNG', compress_level=1)     # fast: it's only a handoff
             del f
             png = base64.b64encode(buf.getvalue()).decode('ascii')
-            self.v.eval_js('window.__addFrame(%d, "%s")' % (i, png))
-            i += 1
+            self.v.eval_js('window.__addFrame(%d, "%s")' % (count, png))
+            count += 1
         gc.collect()
-        frames = [None] * count                       # only the count is used below
         t0 = time.time()
-        while self.v.eval_js('String(window.__added)') != str(len(frames)):
+        while self.v.eval_js('String(window.__added)') != str(count):
             if time.time() - t0 > 60:
                 raise RuntimeError('Loading frames into the encoder timed out')
             time.sleep(0.05)
-        log('web encoder: %d frames handed over in %.1f s (%s)' % (len(frames), time.time() - t_start, mem()))
+        log('web encoder: %d frames handed over in %.1f s (%s)' % (count, time.time() - t_start, mem()))
         err = self.v.eval_js('window.__frameErr||""')
         if err:
             raise RuntimeError('Could not load a frame: %s' % err)
         self.n += 1
         job = self.n
-        log('web encoder: animated job %d, %d frames' % (job, len(frames)))
-        self.v.eval_js('window.__anim(%d, %s, %d)' % (job, json.dumps(ANIM_TRIES), max_bytes))
+        log('web encoder: animated job %d, %d frames' % (job, count))
+        self.v.eval_js('window.__anim(%d, %s, %d)' % (job, json.dumps(anim_tries(count)), max_bytes))
         t0 = time.time()
         while True:
             r = self.v.eval_js('window.__res[%d]||""' % job)
@@ -1198,15 +1234,16 @@ class WebEncoder(object):
                 kind, _, data = r.partition(':')
                 if kind == 'ok':
                     d = json.loads(data)
-                    log('web encoder: encoded %d frames in %.1f s (quality %d, every %d, '
+                    log('web encoder: encoded %d frames in %.1f s (quality %d, %d%% of frames, '
                         '%d full pass, %d sample encodes, simd %s, %s)'
-                        % (len(d['frames']), d['ms'] / 1000.0, d['q'], d['step'],
+                        % (len(d['frames']), d['ms'] / 1000.0, d['q'],
+                           100 * len(d['keep']) // count,
                            d['full'], d['sampled'], d['simd'], mem()))
-                    return [base64.b64decode(x) for x in d['frames']], d['step']
+                    return [base64.b64decode(x) for x in d['frames']], d['keep']
                 if kind == 'big':
                     raise ValueError('animated sticker is still over 500 KB at the lowest quality')
                 raise RuntimeError('Animated encoding failed: %s' % data)
-            if time.time() - t0 > 300:
+            if time.time() - t0 > 600:
                 raise RuntimeError('Animated encoding timed out')
             time.sleep(0.1)
 
@@ -1460,7 +1497,7 @@ def _asset(path):
     return ObjCClass('AVURLAsset').alloc().initWithURL_options_(url, None)
 
 
-def video_frames(path, duration_s, fps=MAX_ANIM_FPS, max_side=400):
+def video_frames(path, duration_s, fps=ANIM_FPS, max_side=400):
     """Frames of a video file as PIL images (palette mode, ready for a GIF)."""
     libs = _libs()
     gen = ObjCClass('AVAssetImageGenerator').alloc().initWithAsset_(_asset(path))
@@ -1661,8 +1698,10 @@ def import_video_pin(key, url, duration_ms, encoder_for_sound):
             raise ValueError('no frames could be read from the video')
         log('video %s: %d frames in %.1f s' % (key, len(frames), time.time() - t0))
         gif_name = base + '.gif'
+        ends = [int(round(100.0 * i / ANIM_FPS)) * 10 for i in range(len(frames) + 1)]
         frames[0].save(os.path.join(INBOX_DIR, gif_name), 'GIF', save_all=True,
-                       append_images=frames[1:], duration=int(1000 / MAX_ANIM_FPS), loop=0)
+                       append_images=frames[1:], loop=0,
+                       duration=[b - a for a, b in zip(ends, ends[1:])])
         sound_name = None
         try:
             pcm = video_pcm(tmp_a if abytes else tmp_v)
@@ -2272,21 +2311,21 @@ def make_still(path, size=300):
     return buf.getvalue()
 
 
-def make_preview(path, rect=None, angle=0, size=180, max_frames=30, colors=64):
-    """A small, short copy of a GIF for the grid. rect and angle: a sticker's crop and rotation,
+def make_preview(path, rect=None, angle=0, size=180, colors=64):
+    """A small copy of a GIF for the grid, at about PREVIEW_FPS.
+    rect and angle: a sticker's crop and rotation,
     drawn with the sticker's margin so it lines up with its still."""
     img = Image.open(path)
-    n = getattr(img, 'n_frames', 1)
-    step = max(1, int(math.ceil(n / float(max_frames))))
-    frames, durs = [], []
-    for i in range(n):
+    durs = []
+    for i in range(getattr(img, 'n_frames', 1)):
         img.seek(i)
-        d = int(img.info.get('duration') or 100)
-        d = d if d >= 20 else 100
-        if i % step:
-            durs[-1] += d
-            continue
-        durs.append(d)
+        durs.append(gif_ms(img))
+        if sum(durs) >= MAX_ANIM_MS:         # a sticker never plays more than this
+            break
+    keep = pick_frames(durs, PREVIEW_FPS)
+    frames = []
+    for i in keep:
+        img.seek(i)
         f = img.convert('RGBA')
         if rect:
             f = rotated(f, angle)
@@ -2306,7 +2345,8 @@ def make_preview(path, rect=None, angle=0, size=180, max_frames=30, colors=64):
             page.paste(f, (0, 0), f)
         frames.append(page.quantize(colors))
     buf = io.BytesIO()
-    frames[0].save(buf, 'GIF', save_all=True, append_images=frames[1:], duration=durs, loop=0)
+    frames[0].save(buf, 'GIF', save_all=True, append_images=frames[1:], loop=0,
+                   duration=merge_durations(durs, keep))
     return buf.getvalue()
 
 
@@ -2321,7 +2361,7 @@ def sticker_cell(p, st, badges):
         if src.endswith('.gif'):
             rect, angle = st.get('crop') or full_rect(), sticker_angle(st)
             cell['anim'] = lambda: cached(os.path.join(pack_dir(p), src),
-                                          'anim %s %s' % (rect, angle),
+                                          'anim%d %s %s' % (PREVIEW_FPS, rect, angle),
                                           lambda f: make_preview(f, rect, angle))
         elif not src:                    # no original to shrink: play the sticker itself
             cell['anim'] = lambda: read_bytes(path)
@@ -2330,7 +2370,7 @@ def sticker_cell(p, st, badges):
 
 def inbox_cell(path, badges):
     return {'path': path, 'badges': badges, 'still': lambda: cached(path, 'still', make_still),
-            'anim': (lambda: cached(path, 'anim', make_preview)) if path.endswith('.gif') else None}
+            'anim': (lambda: cached(path, 'anim%d' % PREVIEW_FPS, make_preview)) if path.endswith('.gif') else None}
 
 
 def read_bytes(path):
