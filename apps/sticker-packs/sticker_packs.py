@@ -63,7 +63,7 @@ STORAGE (folder StickerPacks/ next to this script)
   settings.json        publisher, board_url
   debug.log            one line per risky step, flushed to disk (survives crashes);
                        timing and peak-memory figures on encoding steps; timings of
-                       startup, pack icons, grid loading and slow previews.
+                       every startup step, pack icons, grid loading and slow previews.
   Outside that folder: ~/Library/Caches/StickerPacks holds the grid previews (max 200 MB,
   local to the phone, safe to lose: they are made again when needed).
 
@@ -122,7 +122,8 @@ OPTIMIZATIONS AND WHY (keep them)
     memory only grows); Python pops frames as it hands them over; grid
     animations are small copies (make_preview: 180 px, <=30 frames), only for cells on screen.
   - Startup reads only pack.json files, inbox.json and one folder listing; icons follow
-    after the list shows. No sticker file is read before that.
+    after the list shows. No sticker file is read before that. requests is imported on
+    first use (LazyRequests). mark() times each step; log_startup writes them in one line.
   - Grids never read files on the main thread or put all images in the page's HTML: with many
     animated stickers that was tens of MB per open, and again after every change.
   - The still of an animated sticker is its first WebP frame cut out of the file
@@ -139,6 +140,16 @@ TESTING OFF THE PHONE
   optionally a live sync of the board (www.pinterest.com, i.pinimg.com, v1.pinimg.com).
   Can't run off-device: objc_util calls, ui drawing, the web view encoders.
 """
+import time
+
+STARTUP = [('script begins', time.time())]      # (step, when it ended); see log_startup
+CPU_AT_START = time.process_time()              # small: Pythonista itself was just launched
+
+
+def mark(step):
+    STARTUP.append((step, time.time()))
+
+
 import base64
 import ctypes
 import io
@@ -151,20 +162,33 @@ import re
 import shutil
 import struct
 import threading
-import time
 import webbrowser
 from urllib.parse import urljoin
 
-import requests
+mark('standard modules')
 
 import clipboard
 import console
 import dialogs
 import photos
 import ui
+mark('Pythonista modules')
 from PIL import Image
+mark('Pillow')
 from objc_util import (CGSize, ObjCBlock, ObjCClass, ObjCInstance, create_objc_class,
                        ns, nsurl, on_main_thread)
+
+mark('objc_util')
+
+
+class LazyRequests(object):
+    """The requests module, imported on first use: it's slow to load and only syncing needs it."""
+    def __getattr__(self, name):
+        import requests as module
+        return getattr(module, name)
+
+
+requests = LazyRequests()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, 'StickerPacks')
@@ -200,6 +224,19 @@ def log(msg):
             os.fsync(f.fileno())
     except Exception:
         pass
+
+
+def log_startup(done):
+    """One line with how long each startup step took, up to the step called done."""
+    mark(done)
+    steps, STARTUP[:] = STARTUP[:], []
+    if len(steps) < 3:                          # already logged
+        return
+    begin = steps[0][1]
+    log('startup %s: %.2f s in total (began %s, CPU used before %.1f s): %s' % (
+        time.strftime('%Y-%m-%d'), steps[-1][1] - begin,
+        time.strftime('%H:%M:%S', time.localtime(begin)), CPU_AT_START,
+        ', '.join('%s %.2f' % (b[0], b[1] - a[1]) for a, b in zip(steps, steps[1:]))))
 
 
 def mem():
@@ -249,8 +286,13 @@ def sticker_path(p, s):
 def load_packs():
     os.makedirs(ROOT, exist_ok=True)
     packs = []
-    for d in os.listdir(ROOT):
+    names = os.listdir(ROOT)
+    mark('list packs folder')
+    for d in names:
+        t0 = time.time()
         p = read_json(os.path.join(ROOT, d, 'pack.json'), None)
+        if time.time() - t0 > 0.2:
+            mark('slow read of %s/pack.json, up to here' % d)
         if isinstance(p, dict):
             p['id'] = d
             packs.append(p)
@@ -2761,15 +2803,16 @@ class PacksView(ui.View):
 
 class App(object):
     def __init__(self):
-        t0 = time.time()
+        mark('rest of the script')
         self.packs = load_packs()
+        mark('read %d packs' % len(self.packs))
         self.inbox = load_inbox()
-        log('start: %d packs, %d inbox images listed in %.2f s'
-            % (len(self.packs), len(self.inbox['items']), time.time() - t0))
+        mark('read inbox of %d' % len(self.inbox['items']))
         self.list = None
         self.list = PacksView(self)
         self.nav = ui.NavigationView(self.list)
         self.nav.tint_color = ACCENT
+        mark('build screen')
 
     def refresh_list(self):
         if self.list:
@@ -2828,7 +2871,12 @@ class App(object):
 
     def run(self):
         self.nav.present('fullscreen')
-        threading.Thread(target=prune_cache, daemon=True).start()
+
+        def after():
+            log_startup('show screen')
+            time.sleep(3)                       # housekeeping stays out of the way
+            prune_cache()
+        threading.Thread(target=after, daemon=True).start()
 
 
 if __name__ == '__main__':
