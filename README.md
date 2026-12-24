@@ -27,7 +27,7 @@ apps/<app-name>/   one folder per app, of any kind
 | App | Kind | What it does |
 |---|---|---|
 | [sticker-packs](apps/sticker-packs/sticker_packs.py) | Pythonista (iPhone) | WhatsApp sticker packs: static, animated and with sound; Pinterest sync; editor |
-| [pythonista-updater](apps/pythonista-updater/update_apps.py) | Pythonista (iPhone) | Pulls the latest versions of the Pythonista apps from this repo in one tap |
+| [pythonista-updater](apps/pythonista-updater/update_apps.py) | Pythonista (iPhone) | Shows which Pythonista apps have new versions here and updates them (all or chosen) |
 
 Add a row when you add an app.
 
@@ -36,9 +36,7 @@ Add a row when you add an app.
 - **First install:** import the script once (open the file in the Claude app, Share → Run Pythonista
   Script → import), including `update_apps.py`.
 - **Updates:** run **Update Apps** (`pythonista3://update_apps.py?action=run`, handy as a
-  home-screen shortcut). It pulls every app listed in its `APPS` table from `main` and keeps
-  backups of replaced files. When adding a Pythonista app, add it to `APPS`.
-- **Token (once, because the repo is private):** GitHub → Settings → Developer settings →
-  Fine-grained tokens → Generate new token. Repository access: only `myapps`. Permissions:
-  Contents → Read-only. Paste it when Update Apps asks; it's kept in Pythonista's keychain.
+  home-screen shortcut). It compares each app in its `APPS` table with `main` (by the file's git
+  hash), shows what changed and when, and updates all or the ones you choose, keeping backups.
+  It lists itself too. When adding a Pythonista app, add it to `APPS`.
 - Details and lessons: `.claude/skills/pythonista/`.

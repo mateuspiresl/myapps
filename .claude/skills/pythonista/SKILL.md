@@ -20,7 +20,7 @@ If Mateus edited an app on his phone, ask for his file and commit it first, then
 - **Get the repo:** if it isn't in the session yet, attach it with `add_repo` (push access) and
   clone it.
 - **Phone updates:** the **Update Apps** script (`apps/pythonista-updater/update_apps.py`)
-  pulls every app in its `APPS` table from `main` in one tap. A new Pythonista app needs a line
+  shows which apps in its `APPS` table differ from `main` and updates all or the chosen ones. A new Pythonista app needs a line
   there, plus a row in the README's app table.
 
 ## Working on an app
