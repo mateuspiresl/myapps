@@ -109,6 +109,8 @@ HOW IT WORKS (main pieces)
   Video       fetch_pin_video, video_frames (AVAssetImageGenerator), video_pcm
               (AVAssetReader, 48 kHz mono 16-bit), normalize_pcm, check_ogg_opus,
               import_video_pin.
+  Threads     start_thread: ends quietly when another script starts, because Pythonista then
+              clears this script's globals. Copies and backups continue on the next launch.
   Picker      PHPickerViewController with a delegate class; assets are read by local id
               with Pythonista's photos module (needs Full Access).
   UI          PacksView, PackView, InboxView, EditView + CropCanvas, GridWeb (web view
@@ -263,6 +265,18 @@ def log_startup(done):
         ', '.join('%s %.2f' % (b[0], b[1] - a[1]) for a, b in zip(steps, steps[1:]))))
 
 
+def start_thread(work):
+    """Run work() in the background. When another script starts, Pythonista clears this one's
+    globals and any thread still running hits a NameError: end it quietly then."""
+    def guarded():
+        try:
+            work()
+        except NameError:
+            if 'start_thread' in globals():     # still our script: a real bug
+                raise
+    threading.Thread(target=guarded, daemon=True).start()
+
+
 def mem():
     """Peak memory of this app so far, for the log."""
     try:
@@ -395,10 +409,10 @@ class Backup(object):
             if self.running:
                 return
             self.running = True
-        threading.Thread(target=self.work, daemon=True).start()
+        start_thread(self.work)
 
     def work(self):
-        while True:
+        while globals().get('backup') is self:  # False once this script is run again
             due = self.dirty
             while time.time() < due:
                 time.sleep(0.5)
@@ -445,6 +459,8 @@ class Backup(object):
         todo.sort(key=lambda n: (n.endswith('.json'), n))   # a pack.json goes after its files
         gone = [n for n in done if n not in local]
         for k, n in enumerate(todo):
+            if globals().get('backup') is not self:
+                return
             self.say('Backing up to iCloud, %d left' % (len(todo) - k))
             dst = os.path.join(ICLOUD_ROOT, n)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -2362,7 +2378,7 @@ class GridWeb(ui.View):
             if self.loading:
                 return
             self.loading = True
-        threading.Thread(target=self.load_images, daemon=True).start()
+        start_thread(self.load_images)
 
     def load_images(self):
         """Give the page the images it wants, a few at a time, until it wants nothing more.
@@ -2989,7 +3005,7 @@ class PacksView(ui.View):
         self.empty.hidden = len(items) > 1
         if missing and not self.loading_icons:
             self.loading_icons = True
-            threading.Thread(target=self.load_icons, daemon=True).start()
+            start_thread(self.load_icons)
 
     def row_tapped(self, ds):
         if ds.selected_row == 0:
@@ -3120,7 +3136,7 @@ class App(object):
             prune_cache()
             if not self.copying:
                 backup.soon(0)                  # finish what the last run didn't
-        threading.Thread(target=after, daemon=True).start()
+        start_thread(after)
 
 
 if __name__ == '__main__':
