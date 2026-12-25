@@ -27,7 +27,7 @@ apps/<app-name>/   one folder per app, of any kind
 
 | App | Kind | What it does |
 |---|---|---|
-| [sticker-packs](apps/sticker-packs/sticker_packs.py) | Pythonista (iPhone) | WhatsApp sticker packs: static, animated and with sound; Pinterest sync; editor |
+| [sticker-packs](apps/sticker-packs/sticker_packs.py) | Pythonista (iPhone) | WhatsApp sticker packs: static, animated and with sound; Pinterest sync; videos and files shared from other apps; editor |
 | [pythonista-updater](apps/pythonista-updater/update_apps.py) | Pythonista (iPhone) | Shows which Pythonista apps have new versions here and updates them (all or chosen) |
 
 Add a row when you add an app.

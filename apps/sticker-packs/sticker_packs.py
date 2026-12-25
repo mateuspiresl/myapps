@@ -1,16 +1,17 @@
 """
 Sticker Packs: make and manage WhatsApp sticker packs on iPhone with Pythonista 3.
 
-Static, animated and sound stickers, synced from a Pinterest board or picked from
-Photos, edited on the phone, and handed to WhatsApp through its official iOS API
-(the same pasteboard hand-off real sticker apps use). One file, no other apps.
+Static, animated and sound stickers, synced from a Pinterest board, picked from Photos
+or shared from other apps (images, GIFs, videos), edited on the phone, and handed to
+WhatsApp through its official iOS API (the same pasteboard hand-off real sticker apps
+use). One file, no other apps.
 Home of the code: apps/sticker-packs/ in the apps repo; the phone gets new versions with
 the Update Apps script (apps/pythonista-updater/).
 Keep this header in step with the code: describe what the app does now (no change log).
 
 FEATURES
   Packs list (start screen)
-    - First row: "Pinterest inbox (N new)". Then each pack: icon, sticker count,
+    - First row: "Inbox (N new)". Then each pack: icon, sticker count,
       a play mark for animated packs, a dot when changed since the last send.
     - New: asks the name, then Static or Animated (GIFs); the publisher is asked
       once and remembered. Sync: checks the Pinterest board (see below).
@@ -18,8 +19,10 @@ FEATURES
     - Grid where GIFs and animated stickers play in a loop. A star marks the pack
       icon; a speaker marks stickers with sound.
     - Add stickers: From Photos (fit whole image), From Photos (crop to square)
-      (native iOS picker, multi-select, GIFs keep all frames) or Paste a copied
-      cut-out (subject lifted in the Photos app, then Copy).
+      (native iOS picker, multi-select, GIFs keep all frames), Video from Photos (one at
+      a time, trimmed to 10 s in the picker, then fit or crop; keeps its sound; a static
+      pack gets the first frame) or Paste a copied cut-out (subject lifted in the Photos
+      app, then Copy).
     - Send to WhatsApp. More: rename, change publisher, Send as a new copy
       (new identifier, for when WhatsApp won't update a pack), delete pack. Animated packs
       also have Re-encode all: makes every GIF sticker again from its original with the
@@ -35,7 +38,16 @@ FEATURES
       angle to zero it), Reset, Save. Non-destructive: every sticker keeps its
       original, so crops can be widened again. Animated stickers are edited on
       the first frame and re-rendered on every frame.
-  Pinterest inbox
+  Share from other apps
+    - Images, GIFs and videos (first 10 s, with sound), one or several. They land in the
+      inbox already selected: tap Add to pack. Animated WebP comes in as a still; WebM can't
+      be read.
+    - Shortcut (opens the app at once): Shortcuts app > new shortcut, "Show in Share Sheet"
+      on, receiving Images, Media and Files; one action, Run Pythonista Script, with this
+      script, Input Files = Shortcut Input and Run in Pythonista on.
+    - Without the shortcut: share sheet > Run Pythonista Script > this script. It only saves
+      the files; they are imported the next time the app opens.
+  Inbox (new pins and shared files)
     - Sync downloads only pins never seen before from the board (default
       https://www.pinterest.com/mateusplpl/stickers/, changeable under More).
       Images are kept at most 1024 px; GIFs stay animated (GIF badge); video
@@ -66,6 +78,7 @@ where opening any file took over a second. A copy is kept there as a backup, see
     seen stops re-downloads; gifs and videos force one re-fetch of pins stored as stills
     by older syncs.
   settings.json        publisher, board_url
+  ../incoming/         shared files waiting to be imported (.tried: import started)
   ../debug.log         one line per risky step, flushed to disk (survives crashes);
                        timing and peak-memory figures on encoding steps; timings of
                        every startup step, pack icons, grid loading and slow previews.
@@ -114,11 +127,17 @@ HOW IT WORKS (main pieces)
               and opus-recorder 8.0.5 (libopus worker) for sounds.
   Video       fetch_pin_video, video_frames (AVAssetImageGenerator), video_pcm
               (AVAssetReader, 48 kHz mono 16-bit), normalize_pcm, check_ogg_opus,
-              import_video_pin.
+              video_to_gif (any video file -> GIF + sound), import_video_pin, load_video.
+  Sharing     App.import_shared: save_shared copies the script's arguments (Shortcuts passes
+              Input Files as paths in sys.argv) to incoming/, take_shared and
+              import_shared_file move them to the inbox under "shared_" keys.
+              save_from_share_sheet is the share-sheet run (little memory: copies only).
   Threads     start_thread: ends quietly when another script starts, because Pythonista then
               clears this script's globals. Copies and backups continue on the next launch.
   Picker      PHPickerViewController with a delegate class; assets are read by local id
-              with Pythonista's photos module (needs Full Access).
+              with Pythonista's photos module (needs Full Access). Videos use
+              UIImagePickerController (pick_video), which gives a file without completion
+              blocks and has a trim screen; it needs no photo access.
   UI          PacksView, PackView, InboxView, EditView + CropCanvas, GridWeb (web view
               grid, taps come back as app:// links), Busy overlay, choose() dialog.
   Grid        GridWeb.render loads a page of empty cells. The page's want() names the images
@@ -186,10 +205,12 @@ import os
 import re
 import shutil
 import struct
+import sys
+import tempfile
 import threading
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urljoin
+from urllib.parse import unquote, urljoin, urlparse
 
 mark('standard modules')
 
@@ -222,6 +243,7 @@ BASE = os.path.join(os.path.expanduser('~'), 'Documents', 'StickerPacksData')   
 LOCAL_ROOT = os.path.join(BASE, 'StickerPacks')
 LOG = os.path.join(BASE, 'debug.log')
 CACHE = os.path.join(BASE, 'previews')
+INCOMING = os.path.join(BASE, 'incoming')            # shared files not imported yet, see take_shared
 BACKED_UP = os.path.join(BASE, 'backed_up.json')     # {file: [size, mtime]} as last copied to iCloud
 IN_ICLOUD = 'Mobile Documents' in HERE               # iOS keeps every iCloud Drive folder there
 SIZE = 512
@@ -1046,6 +1068,75 @@ def pick_photos(limit):
     return getters
 
 
+# ---------- one video, trimmed in the system's own screen ----------
+# UIImagePickerController hands over a file through its delegate. PHPicker only gives videos
+# through completion blocks, which crash Pythonista.
+
+_video = {'cls': None, 'event': None, 'path': None, 'error': None, 'delegate': None}
+
+
+def imagePickerController_didFinishPickingMediaWithInfo_(_self, _cmd, picker, info):
+    try:
+        url = ObjCInstance(info).objectForKey_('UIImagePickerControllerMediaURL')
+        src = str(url.path())
+        dst = os.path.join(tempfile.mkdtemp(), 'video' + (os.path.splitext(src)[1] or '.mov'))
+        shutil.copyfile(src, dst)                 # iOS may delete its file after this returns
+        _video['path'] = dst
+        log('video picked: %d KB' % (os.path.getsize(dst) // 1024))
+    except Exception as e:
+        log('video picker callback error: %r' % e)
+        _video['error'] = str(e)
+    ObjCInstance(picker).dismissViewControllerAnimated_completion_(True, None)
+    _video['event'].set()
+
+
+def imagePickerControllerDidCancel_(_self, _cmd, picker):
+    ObjCInstance(picker).dismissViewControllerAnimated_completion_(True, None)
+    _video['event'].set()
+
+
+@on_main_thread
+def _present_video_picker():
+    try:
+        if _video['cls'] is None:
+            _video['cls'] = create_objc_class(
+                'StickerPacksVideoDelegate%d' % int(time.time() * 1000),
+                methods=[imagePickerController_didFinishPickingMediaWithInfo_,
+                         imagePickerControllerDidCancel_],
+                protocols=['UINavigationControllerDelegate', 'UIImagePickerControllerDelegate'])
+        picker = ObjCClass('UIImagePickerController').alloc().init()
+        picker.setSourceType_(0)                       # the photo library
+        picker.setMediaTypes_(ns(['public.movie']))
+        picker.setAllowsEditing_(True)                 # shows the trim handles...
+        picker.setVideoMaximumDuration_(MAX_ANIM_MS / 1000.0)      # ... limited to 10 s
+        picker.setVideoQuality_(3)                     # 640x480: enough for a sticker, and fast
+        _video['delegate'] = _video['cls'].alloc().init()          # the picker holds it weakly
+        picker.setDelegate_(_video['delegate'])
+        picker.setModalInPresentation_(True)
+        vc = ObjCClass('UIApplication').sharedApplication().keyWindow().rootViewController()
+        while vc.presentedViewController():
+            vc = vc.presentedViewController()
+        vc.presentViewController_animated_completion_(picker, True, None)
+        log('video picker presented')
+    except Exception as e:
+        log('video picker failed: %r' % e)
+        _video['error'] = str(e)
+        _video['event'].set()
+
+
+def pick_video():
+    """System picker for one video. Returns the path of a copy (in its own temporary folder),
+    or None if cancelled."""
+    _video.update(event=threading.Event(), path=None, error=None)
+    time.sleep(0.6)          # let the menu that opened this finish closing
+    _present_video_picker()
+    _video['event'].wait()
+    time.sleep(0.8)
+    if _video['error']:
+        raise RuntimeError(_video['error'])
+    return _video['path']
+
+
 # =====================================================================
 # WebP encoding
 # =====================================================================
@@ -1503,6 +1594,18 @@ def _store_inbox_image(key, img):
     return fname
 
 
+def store_inbox_file(key, raw):
+    """Save image bytes in the inbox folder: GIFs as they are, the rest at most 1024 px."""
+    img = open_image(raw)
+    if not is_animated(img):
+        return _store_inbox_image(key, img)
+    fname = re.sub(r'[^A-Za-z0-9_-]', '_', key)[:80] + '.gif'
+    os.makedirs(INBOX_DIR, exist_ok=True)
+    with open(os.path.join(INBOX_DIR, fname), 'wb') as f:
+        f.write(raw)
+    return fname
+
+
 def sync_board(inbox, progress, view=None):
     """Download pins not seen before. Returns (on_board, downloaded, failed).
     view: a visible view to host the sound encoder for video pins."""
@@ -1535,14 +1638,7 @@ def sync_board(inbox, progress, view=None):
             else:
                 r = requests.get(url, timeout=30, headers={'User-Agent': PIN_HEADERS['User-Agent']})
                 r.raise_for_status()
-                img = open_image(r.content)
-                if is_animated(img):
-                    fname = re.sub(r'[^A-Za-z0-9_-]', '_', key)[:80] + '.gif'
-                    os.makedirs(INBOX_DIR, exist_ok=True)
-                    with open(os.path.join(INBOX_DIR, fname), 'wb') as f:
-                        f.write(r.content)
-                else:
-                    fname = _store_inbox_image(key, img)
+                fname = store_inbox_file(key, r.content)
         except Exception as e:
             log('sync: %s failed: %r' % (key, e))
             failed += 1          # not marked seen, so the next sync tries again
@@ -1574,7 +1670,7 @@ def sync_board(inbox, progress, view=None):
 
 
 # =====================================================================
-# Video pins: frames and sound (iOS AVFoundation, no extra apps)
+# Videos: frames and sound (iOS AVFoundation, no extra apps)
 # =====================================================================
 
 class CMTime(ctypes.Structure):
@@ -1607,6 +1703,18 @@ def _asset(path):
     _libs()
     url = ObjCClass('NSURL').fileURLWithPath_(path)
     return ObjCClass('AVURLAsset').alloc().initWithURL_options_(url, None)
+
+
+def video_seconds(path):
+    """Length of a video. 10 s when iOS doesn't say: frames past the end are skipped anyway."""
+    try:
+        d = _asset(path).duration(argtypes=[], restype=CMTime)
+        s = d.value / float(d.timescale)
+        if s > 0:
+            return s
+    except Exception as e:
+        log('video: length unknown: %r' % e)
+    return MAX_ANIM_MS / 1000.0
 
 
 def video_frames(path, duration_s, fps=ANIM_FPS, max_side=400):
@@ -1785,6 +1893,49 @@ def _pin_video(pin):
     return None
 
 
+def video_to_gif(video, audio, seconds, folder, base, encoder_for_sound):
+    """Turn a video file into <base>.gif (+ <base>.opus) in folder. audio: a separate sound file,
+    or None to use the video's own. Returns (gif_name, sound_name or None)."""
+    t0 = time.time()
+    frames = video_frames(video, seconds)
+    if not frames:
+        raise ValueError('no frames could be read from the video')
+    log('video %s: %d frames in %.1f s' % (base, len(frames), time.time() - t0))
+    gif_name = base + '.gif'
+    ends = [int(round(100.0 * i / ANIM_FPS)) * 10 for i in range(len(frames) + 1)]
+    frames[0].save(os.path.join(folder, gif_name), 'GIF', save_all=True,
+                   append_images=frames[1:], loop=0,
+                   duration=[b - a for a, b in zip(ends, ends[1:])])
+    del frames
+    sound_name = None
+    try:
+        pcm = video_pcm(audio or video)
+        pcm = normalize_pcm(pcm) if pcm else None
+        if pcm:
+            opus = encoder_for_sound().encode_opus(pcm, 48000)
+            secs = check_ogg_opus(opus)
+            sound_name = base + '.opus'
+            with open(os.path.join(folder, sound_name), 'wb') as f:
+                f.write(opus)
+            log('video %s: sound %.1f s, %d KB' % (base, secs, len(opus) // 1024))
+        else:
+            log('video %s: no sound' % base)
+    except Exception as e:
+        log('video %s: sound failed: %r' % (base, e))   # keep the animation anyway
+        sound_name = None
+    return gif_name, sound_name
+
+
+def load_video(path, enc):
+    """A video file as an animated image for add_sticker; .sticker_sound is its sound's path."""
+    folder = os.path.dirname(path)
+    gif, sound = video_to_gif(path, None, video_seconds(path), folder, 'sticker', lambda: enc)
+    with open(os.path.join(folder, gif), 'rb') as f:
+        img = open_image(f.read())
+    img.sticker_sound = os.path.join(folder, sound) if sound else None
+    return img
+
+
 def import_video_pin(key, url, duration_ms, encoder_for_sound):
     """Turn a video pin into an inbox GIF (+ .opus sound). Returns (gif_name, sound_name)."""
     base = re.sub(r'[^A-Za-z0-9_-]', '_', key)[:80]
@@ -1803,39 +1954,137 @@ def import_video_pin(key, url, duration_ms, encoder_for_sound):
         if abytes:
             with open(tmp_a, 'wb') as f:
                 f.write(abytes)
-        dur = (duration_ms or 10000) / 1000.0
-        t0 = time.time()
-        frames = video_frames(tmp_v, dur)
-        if not frames:
-            raise ValueError('no frames could be read from the video')
-        log('video %s: %d frames in %.1f s' % (key, len(frames), time.time() - t0))
-        gif_name = base + '.gif'
-        ends = [int(round(100.0 * i / ANIM_FPS)) * 10 for i in range(len(frames) + 1)]
-        frames[0].save(os.path.join(INBOX_DIR, gif_name), 'GIF', save_all=True,
-                       append_images=frames[1:], loop=0,
-                       duration=[b - a for a, b in zip(ends, ends[1:])])
-        sound_name = None
-        try:
-            pcm = video_pcm(tmp_a if abytes else tmp_v)
-            pcm = normalize_pcm(pcm) if pcm else None
-            if pcm:
-                opus = encoder_for_sound().encode_opus(pcm, 48000)
-                secs = check_ogg_opus(opus)
-                sound_name = base + '.opus'
-                with open(os.path.join(INBOX_DIR, sound_name), 'wb') as f:
-                    f.write(opus)
-                log('video %s: sound %.1f s, %d KB' % (key, secs, len(opus) // 1024))
-            else:
-                log('video %s: no sound' % key)
-        except Exception as e:
-            log('video %s: sound failed: %r' % (key, e))   # keep the animation anyway
-        return gif_name, sound_name
+        return video_to_gif(tmp_v, tmp_a if abytes else None, (duration_ms or 10000) / 1000.0,
+                            INBOX_DIR, base, encoder_for_sound)
     finally:
         for t in (tmp_v, tmp_a):
             try:
                 os.remove(t)
             except OSError:
                 pass
+
+
+# =====================================================================
+# Files shared from other apps
+# =====================================================================
+
+SHARED = 'shared_'                       # inbox keys of shared files start with this
+
+
+def save_shared(items):
+    """Copy shared files (paths or bytes) into INCOMING, from where take_shared imports them.
+    Returns how many were saved."""
+    os.makedirs(INCOMING, exist_ok=True)
+    n, done = 0, set()
+    for it in items:
+        if isinstance(it, str):
+            if it.startswith('file://'):
+                it = unquote(urlparse(it).path)
+            if it in done or not os.path.isfile(it):
+                continue                          # the share sheet can list a file twice
+            done.add(it)
+        elif not isinstance(it, (bytes, bytearray)):
+            continue
+        ext = os.path.splitext(it)[1].lower() if isinstance(it, str) else ''
+        dst = os.path.join(INCOMING, '%s%d_%02d%s' % (SHARED, int(time.time() * 1000), n, ext))
+        if isinstance(it, str):
+            shutil.copyfile(it, dst + '.tmp')
+        else:
+            with open(dst + '.tmp', 'wb') as f:
+                f.write(it)
+        os.replace(dst + '.tmp', dst)
+        n += 1
+    log('shared: %d of %d item(s) saved' % (n, len(items)))
+    return n
+
+
+def take_shared():
+    """Paths of the files waiting in INCOMING, each renamed to .tried first: a file that
+    crashes the app is dropped on the next launch instead of crashing it every time."""
+    try:
+        names = sorted(os.listdir(INCOMING))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        path = os.path.join(INCOMING, name)
+        if '.tried' in name or name.endswith('.tmp'):
+            log('shared: dropping leftover %s' % name)
+            os.remove(path)
+        else:
+            os.replace(path, path + '.tried')
+            out.append(path + '.tried')
+    return out
+
+
+def video_ext(head):
+    """'.mov' or '.mp4' if a file's first bytes are a video's, else None. HEIC and AVIF images
+    use the same container, told apart by their brand."""
+    kind, brand = head[4:8], head[8:12]
+    if kind == b'ftyp':
+        if brand in (b'heic', b'heix', b'heim', b'heis', b'hevc', b'hevx', b'mif1', b'msf1',
+                     b'avif', b'avis'):
+            return None
+        return '.mov' if brand == b'qt  ' else '.mp4'
+    return '.mov' if kind in (b'moov', b'mdat', b'wide', b'free', b'skip') else None
+
+
+def import_shared_file(path, inbox, encoder_for_sound):
+    """Put one file from take_shared in the inbox. Returns its key."""
+    key = os.path.basename(path).split('.')[0]
+    with open(path, 'rb') as f:
+        head = f.read(16)
+    log('shared: importing %s, %d KB, %r' % (os.path.basename(path), os.path.getsize(path) // 1024, head))
+    sound, ext = None, video_ext(head)
+    if ext:
+        os.makedirs(INBOX_DIR, exist_ok=True)
+        video = os.path.join(INCOMING, key + '.tried' + ext)      # AVFoundation goes by extension
+        os.replace(path, video)
+        try:
+            fname, sound = video_to_gif(video, None, video_seconds(video), INBOX_DIR, key,
+                                        encoder_for_sound)
+        finally:
+            os.remove(video)
+    else:
+        if head[:4] == b'\x1aE\xdf\xa3':
+            raise ValueError("WebM videos aren't supported by iOS")
+        with open(path, 'rb') as f:
+            fname = store_inbox_file(key, f.read())
+        os.remove(path)
+    item = {'key': key, 'file': fname, 'added': time.time(), 'animated': fname.endswith('.gif')}
+    if sound:
+        item['sound'] = sound
+    inbox['items'].append(item)
+    save_inbox(inbox)
+    return key
+
+
+def in_share_sheet():
+    """True when running in the share sheet (or inside Shortcuts), not in the Pythonista app."""
+    try:
+        import appex
+        return bool(appex.is_running_extension())
+    except Exception:
+        return False
+
+
+def save_from_share_sheet():
+    """There, memory is too small to make stickers: only save the files for the next launch."""
+    import appex
+    items = list(sys.argv[1:])
+    for read in (lambda: appex.get_attachments('public.data'), appex.get_images_data):
+        if not any(isinstance(i, bytes) or os.path.isfile(str(i)) for i in items):
+            try:
+                items += list(read() or [])
+            except Exception as e:
+                log('share sheet: %r' % e)
+    n = save_shared(items)
+    if n:
+        alert('Saved %d item%s' % (n, '' if n == 1 else 's'), 'Open Sticker Packs to add %s to a pack.'
+              % ('it' if n == 1 else 'them'))
+    else:
+        alert('Nothing to add', 'Share an image, a GIF or a video.')
+    appex.finish()
 
 
 # =====================================================================
@@ -2135,11 +2384,27 @@ class PackView(ui.View):
             return
         FIT, CROP, PASTE = ('From Photos (fit whole image)', 'From Photos (crop to square)',
                             'Paste a copied cut-out')
-        src = choose('Add stickers', [FIT, CROP, PASTE])
+        VIDEO = 'Video from Photos (%s)' % ('up to 10 s' if p.get('animated')
+                                            else 'first frame and sound')
+        src = choose('Add stickers', [FIT, CROP, VIDEO, PASTE])
         if not src:
             return
         crop = src == CROP
-        if src != PASTE:
+        enc = video = None
+        if src == VIDEO:
+            try:
+                video = pick_video()
+            except Exception as e:
+                alert('Could not get the video', str(e))
+                return
+            framing = video and choose('Framing', ['Fit whole video', 'Crop to square'])
+            if not framing:
+                if video:
+                    shutil.rmtree(os.path.dirname(video), ignore_errors=True)
+                return
+            crop = framing == 'Crop to square'
+            images = [lambda: load_video(video, enc)]      # enc: made below, before this runs
+        elif src != PASTE:
             try:
                 images = pick_photos(room)                  # native picker, max = room left
             except Exception as e:
@@ -2159,7 +2424,6 @@ class PackView(ui.View):
 
         log('adding %d image(s) to %s' % (len(images), p['id']))
         busy = Busy(self, 'Preparing encoder...')
-        enc = None
         added = 0
         try:
             log('creating encoder')
@@ -2169,7 +2433,8 @@ class PackView(ui.View):
                 busy.set('Adding sticker %d of %d...' % (k, len(images)))
                 img = get()
                 log('encoding %d' % k)
-                entry = add_sticker(p, img, crop, enc, k)
+                entry = add_sticker(p, img, crop, enc, k,
+                                    sound_path=getattr(img, 'sticker_sound', None))
                 log('added %d as %s' % (k, entry['file']))
                 added += 1
         except NeedsFullAccess:
@@ -2183,6 +2448,8 @@ class PackView(ui.View):
         finally:
             if enc:
                 enc.close()
+            if video:
+                shutil.rmtree(os.path.dirname(video), ignore_errors=True)
             busy.close()
             if added:
                 changed(p)
@@ -2991,15 +3258,15 @@ class EditView(ui.View):
 
 
 # =====================================================================
-# Pinterest inbox screen
+# Inbox screen: new pins and shared files
 # =====================================================================
 
 class InboxView(ui.View):
-    def __init__(self, app):
+    def __init__(self, app, selected=()):
         self.app = app
-        self.name = 'Pinterest inbox'
+        self.name = 'Inbox'
         self.background_color = 'white'
-        self.sel = set()                      # keys of selected items
+        self.sel = set(selected)              # keys of selected items
         self.btn_add = make_button('Add to pack', self.add_tapped, filled=True)
         self.btn_dismiss = make_button('Dismiss', self.dismiss_tapped)
         self.info = ui.Label(font=('<system>', 14), text_color='#666')
@@ -3075,7 +3342,8 @@ class InboxView(ui.View):
                         pass
         inbox['items'] = [it for it in inbox['items'] if it['key'] not in gone]
         if dismissed:
-            inbox['dismissed'] = sorted(set(inbox['dismissed']) | gone)
+            pins = {k for k in gone if not k.startswith(SHARED)}     # only pins can come back
+            inbox['dismissed'] = sorted(set(inbox['dismissed']) | pins)
         self.sel -= gone
         save_inbox(inbox)
 
@@ -3151,8 +3419,8 @@ class InboxView(ui.View):
     @ui.in_background
     def more_tapped(self, sender):
         inbox = self.app.inbox
-        r = choose('Pinterest inbox', ['Select all', 'Clear selection',
-                                       'Change board link', 'Bring back dismissed images'])
+        r = choose('Inbox', ['Select all', 'Clear selection',
+                             'Change board link', 'Bring back dismissed images'])
         if r == 'Select all':
             self.sel = {it['key'] for it in self.items()}
         elif r == 'Clear selection':
@@ -3235,7 +3503,7 @@ class PacksView(ui.View):
 
     def refresh(self):
         n_inbox = len(self.app.inbox['items'])
-        items = [{'title': '\U0001F4E5  Pinterest inbox' + (' (%d new)' % n_inbox if n_inbox else ''),
+        items = [{'title': '\U0001F4E5  Inbox' + (' (%d new)' % n_inbox if n_inbox else ''),
                   'accessory_type': 'disclosure_indicator'}]
         missing = False
         for p in self.app.packs:
@@ -3364,7 +3632,7 @@ class App(object):
             log('sync failed: %r' % e)
             busy.close()
             alert('Sync failed', 'Could not read the board. Check your connection and the '
-                  'board link (Pinterest inbox > More).\n\n%s' % e)
+                  'board link (Inbox > More).\n\n%s' % e)
             return False
         busy.close()
         self.refresh_list()
@@ -3374,10 +3642,50 @@ class App(object):
         alert('Sync done', msg + ' %d images on the board.' % total)
         return ok > 0
 
+    @ui.in_background
+    def import_shared(self, args):
+        """Bring in files shared from other apps (args: the script's arguments), then open the
+        inbox with them selected."""
+        if args:
+            save_shared(args)
+        files = take_shared()
+        if not files:
+            if args:
+                alert('Nothing to add', 'Share an image, a GIF or a video.')
+            return
+        time.sleep(0.6)                         # the app's screen is still sliding in
+        busy, enc, keys, errors = Busy(self.list, 'Importing...'), [], [], []
+
+        def encoder_for_sound():
+            if not enc:
+                enc.append(WebEncoder(self.list))
+            return enc[0]
+        try:
+            for k, path in enumerate(files, 1):
+                busy.set('Importing %d of %d...' % (k, len(files)))
+                try:
+                    keys.append(import_shared_file(path, self.inbox, encoder_for_sound))
+                except Exception as e:
+                    log('shared: failed: %r' % e)
+                    errors.append(str(e))
+                gc.collect()
+        finally:
+            for e in enc:
+                e.close()
+            busy.close()
+        if errors:
+            alert('Could not import %d of %d' % (len(errors), len(files)), errors[0])
+        if keys:
+            self.refresh_list()
+            self.nav.push_view(InboxView(self, keys))
+
     def run(self):
+        args = sys.argv[1:]
+        del sys.argv[1:]                        # so a rerun can't import them again
         self.nav.present('fullscreen')
         if self.copying:
             self.copy_then_load()
+        self.import_shared(args)                # same queue: waits for the copy
 
         def after():
             log_startup('show screen')
@@ -3389,4 +3697,7 @@ class App(object):
 
 
 if __name__ == '__main__':
-    App().run()
+    if in_share_sheet():
+        save_from_share_sheet()
+    else:
+        App().run()
