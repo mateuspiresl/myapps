@@ -18,11 +18,11 @@ FEATURES
   Pack screen
     - Grid where GIFs and animated stickers play in a loop. A star marks the pack
       icon; a speaker marks stickers with sound.
-    - Add stickers: From Photos (fit whole image), From Photos (crop to square)
-      (native iOS picker, multi-select, GIFs keep all frames), Video from Photos (one at
-      a time, trimmed to 10 s in the picker, then fit or crop; keeps its sound; a static
-      pack gets the first frame) or Paste a copied cut-out (subject lifted in the Photos
-      app, then Copy).
+    - Add stickers: From Photos (native iOS picker, multi-select, GIFs keep all frames),
+      Video from Photos (one at a time, trimmed to 10 s in the picker; keeps its sound; a
+      static pack gets the first frame) or Paste a copied cut-out (subject lifted in the
+      Photos app, then Copy). New stickers always show the whole image, here and from the
+      inbox, with no framing question; Edit image crops them later.
     - Send to WhatsApp. More: rename, change publisher, Send as a new copy
       (new identifier, for when WhatsApp won't update a pack), delete pack. Animated packs
       also have Re-encode all: makes every GIF sticker again from its original with the
@@ -52,7 +52,7 @@ FEATURES
       https://www.pinterest.com/mateusplpl/stickers/, changeable under More).
       Images are kept at most 1024 px; GIFs stay animated (GIF badge); video
       pins become a 15 fps GIF plus an Opus sound (speaker badge).
-    - Tap to select, then Add to pack (pick a pack, then fit or crop) or Dismiss
+    - Tap to select, then Add to pack (pick a pack) or Dismiss
       (never comes back). More: select all, clear selection, change board link,
       bring back dismissed images.
   Sending
@@ -633,14 +633,10 @@ def open_image(raw):
     return img
 
 
-def to_square(img, crop):
+def to_square(img):
+    """Fit the whole image into a transparent 512x512 canvas."""
     img = img.convert('RGBA')
     w, h = img.size
-    if crop:
-        side = min(w, h)
-        l, t = (w - side) // 2, (h - side) // 2
-        img = img.crop((l, t, l + side, t + side))
-        w, h = img.size
     k = (SIZE - 2 * MARGIN) / max(w, h)
     new = (max(1, round(w * k)), max(1, round(h * k)))
     img = img.resize(new, Image.LANCZOS)
@@ -662,18 +658,13 @@ def full_rect():
     return [0.0, 0.0, 1.0, 1.0]
 
 
-def square_rect(w, h):
-    side = min(w, h)
-    return [(w - side) / 2 / w, (h - side) / 2 / h, (w + side) / 2 / w, (h + side) / 2 / h]
-
-
 def render_sticker(src, rect):
     """Cut rect (0-1 fractions of the source) and fit it into a 512x512 sticker."""
     w, h = src.size
     box = (int(round(rect[0] * w)), int(round(rect[1] * h)),
            int(round(rect[2] * w)), int(round(rect[3] * h)))
     box = (box[0], box[1], max(box[2], box[0] + 1), max(box[3], box[1] + 1))
-    return to_square(src.crop(box), False)
+    return to_square(src.crop(box))
 
 
 def rotated(src, angle):
@@ -864,12 +855,12 @@ def reencode_sticker(p, st, enc):
         pass
 
 
-def add_sticker(p, img, crop, enc, idx, sound_path=None):
-    """Encode an image into pack p (crop=True: centred square). Returns the new entry.
+def add_sticker(p, img, enc, idx, sound_path=None):
+    """Encode an image, whole, into pack p. Returns the new entry.
     Animated packs get animated stickers; a GIF added to a static pack uses its first frame.
     sound_path: an .opus/.m4a file to attach as the sticker's sound."""
     still = prepare_source(img)
-    rect = square_rect(*still.size) if crop else full_rect()
+    rect = full_rect()
     if p.get('animated'):
         data = encode_animated(enc, img if is_animated(img) else still, rect, 0)
     else:
@@ -2382,14 +2373,12 @@ class PackView(ui.View):
         if room <= 0:
             alert('This pack is full', 'WhatsApp packs hold up to 30 stickers.')
             return
-        FIT, CROP, PASTE = ('From Photos (fit whole image)', 'From Photos (crop to square)',
-                            'Paste a copied cut-out')
+        PHOTOS, PASTE = 'From Photos', 'Paste a copied cut-out'
         VIDEO = 'Video from Photos (%s)' % ('up to 10 s' if p.get('animated')
                                             else 'first frame and sound')
-        src = choose('Add stickers', [FIT, CROP, VIDEO, PASTE])
+        src = choose('Add stickers', [PHOTOS, VIDEO, PASTE])
         if not src:
             return
-        crop = src == CROP
         enc = video = None
         if src == VIDEO:
             try:
@@ -2397,12 +2386,8 @@ class PackView(ui.View):
             except Exception as e:
                 alert('Could not get the video', str(e))
                 return
-            framing = video and choose('Framing', ['Fit whole video', 'Crop to square'])
-            if not framing:
-                if video:
-                    shutil.rmtree(os.path.dirname(video), ignore_errors=True)
+            if not video:
                 return
-            crop = framing == 'Crop to square'
             images = [lambda: load_video(video, enc)]      # enc: made below, before this runs
         elif src != PASTE:
             try:
@@ -2433,7 +2418,7 @@ class PackView(ui.View):
                 busy.set('Adding sticker %d of %d...' % (k, len(images)))
                 img = get()
                 log('encoding %d' % k)
-                entry = add_sticker(p, img, crop, enc, k,
+                entry = add_sticker(p, img, enc, k,
                                     sound_path=getattr(img, 'sticker_sound', None))
                 log('added %d as %s' % (k, entry['file']))
                 added += 1
@@ -3370,10 +3355,6 @@ class InboxView(ui.View):
             alert('Not enough room', '"%s" has room for %d more. Only the first %d will be added.'
                   % (pack['name'], room, room))
             its = its[:room]
-        r = choose('Framing', ['Fit whole image', 'Crop to square'])
-        if not r:
-            return
-        crop = r == 'Crop to square'
 
         busy = Busy(self, 'Preparing encoder...')
         enc, done = None, []
@@ -3384,7 +3365,7 @@ class InboxView(ui.View):
                 with open(inbox_path(it), 'rb') as f:
                     img = open_image(f.read())
                 snd = os.path.join(INBOX_DIR, it['sound']) if it.get('sound') else None
-                add_sticker(pack, img, crop, enc, k, sound_path=snd)
+                add_sticker(pack, img, enc, k, sound_path=snd)
                 done.append(it)
                 del img
                 gc.collect()
