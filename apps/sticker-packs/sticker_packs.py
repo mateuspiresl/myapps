@@ -63,6 +63,9 @@ FEATURES
       Update Apps). Home-screen icon: Shortcuts app > Open URLs >
       pythonista3://myapps/sticker-packs/sticker_packs.py?action=run&root=icloud
       Not an ?exec= URL: that freezes a copy and breaks __file__.
+    - When the link starts Pythonista from closed, the script can run before Pythonista's own
+      screen is up. wait_for_pythonista holds our screen back until it is (first run only) and
+      logs each "launch:" step, so a crash there shows how far it got.
 
 STORAGE (Pythonista's local storage, ~/Documents/StickerPacksData/StickerPacks/; not in iCloud,
 where opening any file took over a second. A copy is kept there as a backup, see below)
@@ -303,6 +306,47 @@ def log_startup(done):
         time.strftime('%Y-%m-%d'), steps[-1][1] - begin,
         time.strftime('%H:%M:%S', time.localtime(begin)), CPU_AT_START,
         ', '.join('%s %.2f' % (b[0], b[1] - a[1]) for a, b in zip(steps, steps[1:]))))
+
+
+# Set once per launch of Pythonista: the environment outlives a script run, but not the app.
+FIRST_RUN = not os.environ.get('STICKER_PACKS_RAN')
+os.environ['STICKER_PACKS_RAN'] = '1'
+
+
+def log_launch(step):
+    if FIRST_RUN:
+        log('launch: ' + step)
+
+
+log_launch('script loaded its modules')
+
+
+@on_main_thread
+def pythonista_screen_ready():
+    """True once Pythonista is in front and its main window shows its own screen."""
+    app = ObjCClass('UIApplication').sharedApplication()
+    if app.applicationState() != 0:             # 0: active
+        return False
+    window = app.keyWindow()
+    root = window.rootViewController() if window else None
+    return bool(root and root.isViewLoaded() and root.view().window())
+
+
+def wait_for_pythonista(limit=6, settle=1.0):
+    """When our link started Pythonista, wait until it has finished opening. Showing a view
+    before that can close the app. Later runs don't wait."""
+    if not FIRST_RUN:
+        return
+    end, ready = time.time() + limit, False
+    try:
+        while not ready and time.time() < end:
+            ready = pythonista_screen_ready()
+            if not ready:
+                time.sleep(0.1)
+    except Exception as e:
+        log('launch: ready check failed: %r' % e)
+    log_launch('Pythonista is ready' if ready else 'gave up waiting for Pythonista')
+    time.sleep(settle)                          # its opening animation
 
 
 def start_thread(work):
@@ -3663,7 +3707,9 @@ class App(object):
     def run(self):
         args = sys.argv[1:]
         del sys.argv[1:]                        # so a rerun can't import them again
+        log_launch('showing the screen')
         self.nav.present('fullscreen')
+        log_launch('screen shown')
         if self.copying:
             self.copy_then_load()
         self.import_shared(args)                # same queue: waits for the copy
@@ -3681,4 +3727,6 @@ if __name__ == '__main__':
     if in_share_sheet():
         save_from_share_sheet()
     else:
+        wait_for_pythonista()
+        mark('wait for Pythonista')
         App().run()
