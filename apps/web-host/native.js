@@ -22,6 +22,7 @@
    backup.info()                       {text}: its state in words
    backup.check()                      {files} a restore would bring; 0 if this phone has data
    backup.restore()                    {files}; only when this phone has no data (see backup in web_host.py)
+   outside.readJSON({label, path})     a JSON file from another folder, or null (see read_from in web_host.py)
    screen.keepAwake(on)
    log(text)                           adds a line to the app's debug.log
    app.home(), app.close()             back to the launcher; close the web view
@@ -99,6 +100,7 @@
     clipboard: group('clipboard', ['getImage', 'setData']),
     http: group('http', ['request']),
     share: group('share', ['take']),
+    outside: group('outside', ['readJSON']),
     backup: group('backup', ['info', 'check', 'restore']),
     open: {url: url => call('open.url', {url})},
     screen: {keepAwake: on => call('screen.keepAwake', {on})},

@@ -1,5 +1,5 @@
 /* Packs, inbox and settings: what is stored, and the operations on it. No screen code.
-   packs/<id>/pack.json {id, name, publisher, animated, tray, edit, sent, copy, seq, created,
+   packs/<id>/pack.json {id, wa, name, publisher, animated, tray, edit, sent, copy, seq, created,
      stickers: [{file, src, crop, rot90, fine, emojis, sound, enc}]}
    packs/_inbox/inbox.json {items: [{key, file, added, animated, sound}], seen, dismissed, gifs, videos}
    packs/settings.json {publisher, board_url}
@@ -24,6 +24,7 @@ export async function load() {
     const p = await files.readJSON(`packs/${f.name}/pack.json`);
     return p && Array.isArray(p.stickers) ? {...p, id: f.name} : null;
   }))).filter(Boolean).sort((a, b) => (a.created || 0) - (b.created || 0));
+  for (const p of store.packs) await whatsappId(p).catch(e => native.log(`id of ${p.id}: ${e}`));     // sendPack tries again
   store.settings = await files.readJSON('packs/settings.json', {}) || {};
   const [inbox, there] = await Promise.all([files.readJSON(INBOX + 'inbox.json', {}), files.list('packs/_inbox')]);
   const names = new Set(there.map(f => f.name));
@@ -37,7 +38,7 @@ export const setting = (key, value) => { store.settings[key] = value; return fil
 
 export async function newPack(name, publisher, animated) {
   const slug = name.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40).replace(/^_+|_+$/g, '') || 'pack', now = Date.now() / 1000;
-  const p = {id: `${slug}_${Math.floor(now)}`, name, publisher, stickers: [], tray: 0, edit: 0, sent: -1, copy: 0, created: now, animated: !!animated};
+  const id = `${slug}_${Math.floor(now)}`, p = {id, wa: id, name, publisher, stickers: [], tray: 0, edit: 0, sent: -1, copy: 0, created: now, animated: !!animated};
   await savePack(p);
   store.packs.push(p);
   return p;
@@ -165,14 +166,29 @@ export async function openVideo(video, audio, maxSeconds = 10) {
 
 const base64 = blob => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.slice(r.result.indexOf(',') + 1)); r.onerror = () => no(r.error); r.readAsDataURL(blob); });
 
+/** Set p.wa, the identifier WhatsApp knows the pack by ("_c<copy>" is added after Send as a new copy).
+    Packs that came from the earlier Python app get the identifier, copy number and sent state they had
+    there, so WhatsApp takes them for the packs it already has. Packs first sent from here, while this app
+    added "_web" to identifiers, keep that. Once set, wa never changes. */
+async function whatsappId(p) {
+  if (p.wa) return;
+  const old = await native.outside.readJSON({label: 'old', path: p.id + '/pack.json'});
+  const next = {wa: p.id};
+  if (old) { next.copy = old.copy || 0; next.sent = (old.edit || 0) <= (p.edit || 0) ? old.sent ?? -1 : -1; }
+  else if ((p.sent ?? -1) >= 0) next.wa = p.id + '_web';
+  await savePack({...p, ...next});
+  Object.assign(p, next);
+  native.log(`id of "${p.name}": ${p.wa}${p.copy ? '_c' + p.copy : ''}`);
+}
+
 export async function sendPack(p) {
+  await whatsappId(p);
   const n = p.stickers.length;
   if (n < MIN || n > MAX) throw new Error(`A pack needs ${MIN} to ${MAX} stickers. This one has ${n}.`);
   const icon = M.canvas(96, 96), first = await M.decode(new Blob([M.firstFrame(await bytes(stickerPath(p, p.stickers[p.tray] || p.stickers[0])))]));
   icon.getContext('2d').imageSmoothingQuality = 'high';
   icon.getContext('2d').drawImage(first, 0, 0, 96, 96);
-  // WhatsApp knows a pack by its identifier, so its form must never change ("_web" is only history)
-  const head = {identifier: p.id + '_web' + (p.copy ? '_c' + p.copy : ''), name: p.name, publisher: p.publisher,
+  const head = {identifier: p.wa + (p.copy ? '_c' + p.copy : ''), name: p.name, publisher: p.publisher,
     tray_image: await base64(await M.toBlob(icon)), animated_sticker_pack: !!p.animated};
   const parts = [JSON.stringify(head).slice(0, -1), ',"stickers":['];          // in pieces: it can be 20 MB
   for (const [i, s] of p.stickers.entries()) {

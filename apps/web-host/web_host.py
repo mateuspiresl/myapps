@@ -14,11 +14,12 @@ A WEB APP
     name            shown in the launcher
     main            first page, default index.html
     native          groups of calls it may use: photos, clipboard, http, media, open, share
-                    (files, backup, screen, log and app are always allowed)
+                    (files, backup, outside, screen, log and app are always allowed)
     hosts           domains it may reach with native.http (subdomains included)
     open_urls       URL prefixes it may open in other apps
     receives_files  true: files shared to the host go to this app
     backup          data folders to keep a copy of in iCloud
+    read_from       {label: folder under Documents} with JSON files it may read, never change
   Its pages load the API with <script src="../../host/native.js"></script>.
 
 LAUNCHING
@@ -87,8 +88,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 APPS_DIR = os.path.dirname(HERE)
 BASE = os.path.join(os.path.expanduser('~'), 'Documents', 'WebApps')
 BACKUPS = os.path.join(APPS_DIR, 'backups')
+DOCUMENTS = os.path.join(os.path.expanduser('~'), 'Documents')
 WAIT = 20                                        # seconds before a call answers "pending"
-ALWAYS = {'files', 'backup', 'screen', 'log', 'app'}
+ALWAYS = {'files', 'backup', 'outside', 'screen', 'log', 'app'}
 TYPES = {'.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm',
          '.webp': 'image/webp', '.json': 'application/json', '.opus': 'audio/ogg',
          '.heic': 'image/heic', '.svg': 'image/svg+xml', '.css': 'text/css', '.html': 'text/html'}
@@ -432,6 +434,19 @@ def files_copy(app, src, dst):
     app.touched(dst)
 
 
+def outside_read_json(app, label, path):
+    """A JSON file from a folder in app.json's read_from; None if it isn't there. A file that is there
+    but can't be read is an error, so the app never takes it for a missing one."""
+    root = (app.info.get('read_from') or {}).get(label)
+    if not root:
+        raise CallError('Not in app.json read_from: %s' % label, 'forbidden')
+    try:
+        with open(safe_join(safe_join(DOCUMENTS, root), path), encoding='utf-8') as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
 def backup_info(app):
     return {'text': app.backup.text if app.backup else ''}
 
@@ -530,6 +545,7 @@ def save_shared(app, items):
 CALLS = {
     'files.list': files_list, 'files.remove': files_remove, 'files.move': files_move,
     'files.copy': files_copy,
+    'outside.readJSON': outside_read_json,
     'backup.info': backup_info, 'backup.check': backup_check, 'backup.restore': backup_restore,
     'http.request': http_request, 'share.take': share_take,
     'log.write': lambda app, text: app.log(str(text)[:4000]),
@@ -874,7 +890,7 @@ def main_ios():
 
 
 def main_desktop(argv):
-    global BASE, BACKUPS
+    global BASE, BACKUPS, DOCUMENTS
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument('--desktop', action='store_true')
@@ -883,7 +899,7 @@ def main_desktop(argv):
     ap.add_argument('--photos', default='')
     o = ap.parse_args(argv)
     BASE = os.path.abspath(o.data)
-    BACKUPS = os.path.join(BASE, 'backups')
+    BACKUPS, DOCUMENTS = os.path.join(BASE, 'backups'), os.path.join(BASE, 'documents')
     desk = load_native('native_desktop')
     desk.PHOTOS, desk.PASTEBOARD = o.photos, os.path.join(BASE, 'pasteboard')
     host = Host(o.port)
