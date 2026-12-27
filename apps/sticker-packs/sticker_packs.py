@@ -24,7 +24,8 @@ FEATURES
       Photos app, then Copy). New stickers always show the whole image, here and from the
       inbox, with no framing question; Edit image crops them later.
     - Send to WhatsApp. More: rename, change publisher, Send as a new copy
-      (new identifier, for when WhatsApp won't update a pack), delete pack. Animated packs
+      (new identifier, for when WhatsApp won't update a pack), Copy what's sent to
+      WhatsApp (as text, images and sounds shortened), delete pack. Animated packs
       also have Re-encode all: makes every GIF sticker again from its original with the
       current encoder settings, with progress, time left and Stop. Stickers already made
       with them are skipped, so a stopped or crashed run continues where it was.
@@ -2135,7 +2136,8 @@ def open_whatsapp():
         webbrowser.open(WHATSAPP_URL)
 
 
-def send_pack(p):
+def build_payload(p):
+    """The JSON WhatsApp reads from the pasteboard, as bytes."""
     n = len(p['stickers'])
     if not MIN_STICKERS <= n <= MAX_STICKERS:
         raise ValueError('A pack needs %d to %d stickers. This one has %d.'
@@ -2161,7 +2163,7 @@ def send_pack(p):
     t = p.get('tray', 0)
     tray = tray_png(raws[t if 0 <= t < n else 0])
     ident = p['id'] + ('_c%d' % p['copy'] if p.get('copy') else '')
-    payload = json.dumps({
+    return json.dumps({
         'identifier': ident,
         'name': p['name'],
         'publisher': p['publisher'],
@@ -2169,6 +2171,9 @@ def send_pack(p):
         'animated_sticker_pack': bool(p.get('animated')),
         'stickers': stickers,
     }).encode('utf-8')
+
+
+def put_on_pasteboard(payload):
     pb = ObjCClass('UIPasteboard').generalPasteboard()
     try:
         data = ns(payload)
@@ -2177,9 +2182,52 @@ def send_pack(p):
     pb.setData_forPasteboardType_(data, PASTEBOARD_TYPE)
     if pb.dataForPasteboardType_(PASTEBOARD_TYPE) is None:
         raise RuntimeError('Could not put the pack on the clipboard.')
+    return pb
+
+
+def send_pack(p):
+    put_on_pasteboard(build_payload(p))
     p['sent'] = p.get('edit', 0)
     save_pack(p)
     open_whatsapp()
+
+
+def describe_blob(text):
+    """Stands in for base64 data in payload_report: format, size and hash of the bytes."""
+    raw = base64.b64decode(text)
+    if raw[:4] == b'RIFF' and raw[8:12] == b'WEBP':
+        kind = 'WebP'
+        if raw[12:16] == b'VP8X':
+            kind += ' %dx%d%s' % (int.from_bytes(raw[24:27], 'little') + 1, int.from_bytes(raw[27:30], 'little') + 1,
+                                  ', %d frames' % raw.count(b'ANMF') if raw[20] & 2 else '')
+    elif raw[:4] == b'\x89PNG':
+        kind = 'PNG %dx%d' % struct.unpack('>II', raw[16:24])
+    else:
+        kind = 'Ogg Opus' if raw[:4] == b'OggS' else 'unknown data'
+    return '<%s, %d bytes, sha1 %s>' % (kind, len(raw), hashlib.sha1(raw).hexdigest()[:12])
+
+
+def payload_report(p):
+    """What WhatsApp would get for this pack, as text short enough to paste in a chat. It goes on the
+    pasteboard the same way as when sending and is read back from there; WhatsApp isn't opened."""
+    payload = build_payload(p)
+    pb = put_on_pasteboard(payload)
+    d = pb.dataForPasteboardType_(PASTEBOARD_TYPE)
+    back = ctypes.string_at(d.bytes(), d.length())
+    kinds = [str(k) for k in pb.pasteboardTypes()]
+    data = json.loads(back.decode('utf-8'))
+    data['tray_image'] = describe_blob(data['tray_image'])
+    for s in data['stickers']:
+        for key in ('image_data', 'sound_data'):
+            if key in s:
+                s[key] = describe_blob(s[key])
+    return '\n'.join([
+        'Link opened: ' + WHATSAPP_URL,
+        'Pasteboard: %d item(s), types %s' % (pb.numberOfItems(), kinds),
+        'Data: %d bytes, sha1 %s, read back %s' % (
+            len(back), hashlib.sha1(back).hexdigest(), 'identical' if back == payload else 'DIFFERENT'),
+        'Images and sounds are shortened to <format, size, hash>. The rest is as sent:',
+        json.dumps(data, ensure_ascii=False, indent=1)])
 
 
 # =====================================================================
@@ -2499,7 +2547,7 @@ class PackView(ui.View):
         p = self.pack
         r = choose(p['name'], ['Rename pack', 'Change publisher'] +
                    (['Re-encode all'] if p.get('animated') else []) +
-                   ['Send as a new copy', 'Delete pack'])
+                   ['Send as a new copy', "Copy what's sent to WhatsApp", 'Delete pack'])
         if r == 'Re-encode all':
             self.reencode_all()
             return
@@ -2529,6 +2577,15 @@ class PackView(ui.View):
                 send_pack(p)
             except Exception as e:
                 alert('Could not send', str(e))
+        elif r == "Copy what's sent to WhatsApp":
+            try:
+                text = payload_report(p)
+                clipboard.set(text)
+                alert('Copied', '%d characters. Paste it in the chat.' % len(text))
+            except Exception as e:
+                log('payload report failed: %r' % e)
+                alert('Could not copy it', str(e))
+            return
         elif r == 'Delete pack':
             try:
                 console.alert('Delete "%s"?' % p['name'],
