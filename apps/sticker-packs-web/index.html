@@ -1,0 +1,43 @@
+<!doctype html>
+<!--
+Sticker Packs Web: the Sticker Packs app as a web page, run by Web Host (apps/web-host/).
+Same features and data format as the Python app (apps/sticker-packs/), to compare the two approaches.
+
+FEATURES
+  Packs list: Inbox row, packs with icon, count, play mark if animated and a dot when changed since
+    the last send. New, Sync, More (copy the packs from the Python app, close).
+  Pack: grid (animations play), Add (photos, a video of up to 10 s with its sound, a copied cut-out),
+    Send to WhatsApp, Select (move, delete), More (rename, publisher, re-encode all, send as a new
+    copy, delete). Tap a sticker: edit image, emoji, move, use as icon, remove sound, delete.
+  Editor: crop, square lock, turn by 90 degrees, straighten by up to 45, reset. Never destructive.
+  Inbox: Pinterest sync, files shared from other apps, add to pack, dismiss, board link, bring back.
+  Not here: the Python app's iCloud backup. The data exists only on this phone.
+
+DATA
+  Web Host's data folder for this app. packs/ has the Python app's layout (see store.js); first
+  launch offers to copy that app's packs. The original is only read, and nothing is synced between
+  the two afterwards. Packs go to WhatsApp under other identifiers (..._web), as separate packs.
+
+FILES
+  app.js            screens               store.js     packs, inbox, sending to WhatsApp
+  media.js          GIF, stickers, WebP, sound          pinterest.js  sync
+  webp.js, encode-worker.js, vendor/      libwebp and libopus (WebAssembly)
+  vendor/: @jsquash/webp 1.5.0 (Apache-2.0) and opus-recorder 8.0.5 (MIT), kept here so the app works
+  offline and its workers load from the same address.
+
+WHATSAPP RULES: see the header of apps/sticker-packs/sticker_packs.py.
+
+OPTIMIZATIONS TO KEEP
+  - Frames go to the encoder workers as pixels, one per worker; the rest wait as PNGs.
+  - Grids play 200 px copies (previews/), made one at a time while nothing else runs. Until a copy
+    exists, a cell shows the sticker's first frame, cut out of the file without decoding it.
+  - Quality drops before frames do, and its starting point is guessed from 8 frames.
+
+TESTING ON A COMPUTER
+  python3 apps/web-host/web_host.py --desktop --photos <folder with images, GIFs and videos>
+-->
+<html lang="en"><head><meta charset="utf-8"><title>Sticker Packs</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<link rel="stylesheet" href="style.css">
+<script src="../../host/native.js"></script>
+</head><body><main id="stack"></main><script type="module" src="app.js"></script></body></html>

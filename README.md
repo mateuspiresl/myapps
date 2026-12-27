@@ -28,6 +28,8 @@ apps/<app-name>/   one folder per app, of any kind
 | App | Kind | What it does |
 |---|---|---|
 | [sticker-packs](apps/sticker-packs/sticker_packs.py) | Pythonista (iPhone) | WhatsApp sticker packs: static, animated and with sound; Pinterest sync; videos and files shared from other apps; editor |
+| [sticker-packs-web](apps/sticker-packs-web/index.html) | Web app (in Web Host) | The same sticker app rewritten as a web page, to compare the two approaches; keeps its own copy of the packs |
+| [web-host](apps/web-host/web_host.py) | Pythonista (iPhone) | Runs web apps full screen and gives them native calls (photos, video, clipboard, HTTP, files) through `native.*` |
 | [pythonista-updater](apps/pythonista-updater/update_apps.py) | Pythonista (iPhone) | Shows which Pythonista apps have new versions here and updates them (all or chosen) |
 
 Add a row when you add an app.
@@ -52,3 +54,12 @@ myapps/                      (Pythonista iCloud)
   defaults to the folder name). Its other files install to `myapps/<folder>/`. Adding an app to the
   repo is all it takes; the updater finds it.
 - Details and lessons: `.claude/skills/pythonista/`.
+
+## Web apps on the phone
+
+A web app is a folder with an `app.json` (name, native calls and sites it may use) and its pages. Give
+it a `pythonista.json` too, so Update Apps installs it next to `web-host/`, which lists and runs it. The
+page calls iOS through `native.*`: see the headers of [web_host.py](apps/web-host/web_host.py) and
+[native.js](apps/web-host/native.js). Launch one with
+`pythonista3://myapps/web-host/web_host.py?action=run&root=icloud&argv=<app folder>`, and try it on a
+computer with `python3 apps/web-host/web_host.py --desktop --photos <folder>`.
