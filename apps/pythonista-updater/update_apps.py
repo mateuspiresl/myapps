@@ -33,22 +33,31 @@ What it does
 
 How "needs an update" is decided
   Each local file's git blob hash (sha1 of "blob <size>\\0" + contents, the hash git gives a
-  file) is compared with the file's hash on main, taken from one request for the repo's file
-  tree. It is exact per file, so other apps' commits don't matter. A difference can also mean
+  file) is compared with the file's hash on main, computed from the
+  downloaded copy of the repo. It is exact per file, so other apps' commits don't matter. A difference can also mean
   the file was edited on the phone; the backup keeps that copy.
 
-Network (public repo, no token): 1 request for the tree, 1 per app for its pythonista.json,
-1 per differing app for its last commit, 1 per file installed (GitHub's contents API, not
-raw.githubusercontent.com, whose cache can lag a few minutes after a merge). Downloads are
-checked against the expected hash.
+Network (public repo, no token)
+  The whole repo comes as one zip (codeload.github.com), which has no hourly limit. GitHub's API,
+  limited to 60 requests an hour without a login, is only asked for the newest commit's id, so the zip
+  can't be an older cached one, and for each differing app's last change. When the API refuses, updates
+  still work: the zip is then the branch's, and the dates and messages are missing.
+
+Installing: a file is written next to the old one and then swapped in. Everything is in
+memory before the first is replaced, so a lost connection can't leave an app half updated.
+
+It also works from outside myapps/ (say, a copy opened from a chat): it then uses the myapps folder in
+Pythonista's iCloud.
 
 Keep this header in step with the code; it is documentation, not a change log.
 """
 import datetime
 import hashlib
+import io
 import json
 import os
 import time
+import zipfile
 
 import console
 import dialogs
@@ -59,11 +68,15 @@ BRANCH = 'main'
 APPS_DIR = 'apps/'
 MARKER = 'pythonista.json'
 
+ICLOUD = '/private/var/mobile/Library/Mobile Documents/iCloud~com~omz-software~Pythonista3/Documents/myapps'
+
 HERE = os.path.dirname(os.path.abspath(__file__))
+if os.path.basename(HERE) != 'myapps' and os.path.isdir(ICLOUD):
+    HERE = ICLOUD
 BACKUPS = os.path.join(HERE, '.app_backups')
 API = 'https://api.github.com/repos/%s' % REPO
 HEADERS = {'User-Agent': 'pythonista-update-apps', 'Accept': 'application/vnd.github+json'}
-SELF = os.path.abspath(__file__)
+SELF = os.path.join(HERE, 'update_apps.py')
 
 
 def blob_sha(data):
@@ -71,21 +84,27 @@ def blob_sha(data):
     return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
 
 
-def remote_tree():
-    """{path: blob sha} for every file on the branch."""
-    r = requests.get('%s/git/trees/%s' % (API, BRANCH), params={'recursive': '1'},
-                     headers=HEADERS, timeout=30)
+def download_repo():
+    """{path: contents} for every file on the branch."""
+    ref = 'refs/heads/' + BRANCH
+    try:
+        r = requests.get('%s/commits/%s' % (API, BRANCH), timeout=20,
+                         headers=dict(HEADERS, Accept='application/vnd.github.sha'))
+        r.raise_for_status()
+        if len(r.text.strip()) == 40:
+            ref = r.text.strip()
+    except Exception:
+        pass                                     # over the hourly limit: the branch's zip will do
+    r = requests.get('https://codeload.github.com/%s/zip/%s' % (REPO, ref),
+                     headers={'User-Agent': HEADERS['User-Agent']}, timeout=120)
     r.raise_for_status()
-    return {e['path']: e['sha'] for e in r.json().get('tree', []) if e.get('type') == 'blob'}
-
-
-def get_file(path, expect_sha=None):
-    r = requests.get('%s/contents/%s' % (API, path), params={'ref': BRANCH},
-                     headers=dict(HEADERS, Accept='application/vnd.github.raw'), timeout=60)
-    r.raise_for_status()
-    if expect_sha and blob_sha(r.content) != expect_sha:
-        raise ValueError('download of %s did not match the repo version, try again' % path)
-    return r.content
+    files = {}
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        for info in z.infolist():
+            path = info.filename.split('/', 1)[-1]      # without the zip's top folder
+            if path and not info.is_dir():
+                files[path] = z.read(info)              # zipfile checks each file's CRC
+    return files
 
 
 def last_change(path):
@@ -121,40 +140,37 @@ def safe_join(root, rel):
     return dest
 
 
-def find_apps(tree):
+def find_apps(repo):
     """Pythonista apps on the branch: folders under apps/ that hold a pythonista.json."""
     apps = []
-    for path in sorted(tree):
+    for path in sorted(repo):
         parts = path.split('/')
         if len(parts) == 3 and path.startswith(APPS_DIR) and parts[2] == MARKER:
             folder = parts[1]
             prefix = APPS_DIR + folder + '/'
-            try:
-                meta = json.loads(get_file(path).decode('utf-8') or '{}')
-            except Exception:
-                meta = {}
+            meta = json.loads(repo[path].decode('utf-8') or '{}')
             install_to = str(meta.get('install_to') or folder).strip('/')
             target = HERE if install_to == '.' else safe_join(HERE, install_to)
             files = {}
-            for p, sha in tree.items():
+            for p, data in repo.items():
                 if p.startswith(prefix) and p != path:
-                    files[p] = (safe_join(target, p[len(prefix):]), sha)
+                    files[p] = (safe_join(target, p[len(prefix):]), data)
             apps.append({'folder': folder, 'name': meta.get('name') or folder,
                          'prefix': prefix, 'files': files})
     return apps
 
 
 def check():
-    apps = find_apps(remote_tree())
+    apps = find_apps(download_repo())
     for a in apps:
         stale, missing = [], 0
-        for path, (local, sha) in a['files'].items():
+        for path, (local, data) in a['files'].items():
             if not os.path.exists(local):
                 missing += 1
                 stale.append(path)
             else:
                 with open(local, 'rb') as f:
-                    if blob_sha(f.read()) != sha:
+                    if blob_sha(f.read()) != blob_sha(data):
                         stale.append(path)
         a['stale'] = stale
         if not stale:
@@ -181,8 +197,7 @@ def describe(a):
 
 def install(a):
     for path in a['stale']:
-        local, sha = a['files'][path]
-        data = get_file(path, sha)
+        local, data = a['files'][path]
         os.makedirs(os.path.dirname(local), exist_ok=True)
         if os.path.exists(local):
             os.makedirs(BACKUPS, exist_ok=True)
@@ -205,6 +220,10 @@ def alert(title, message, *buttons):
 
 
 def main():
+    if os.path.basename(HERE) != 'myapps':
+        alert('Update Apps', 'Move this script into the myapps folder in Pythonista\'s iCloud, then '
+              'run it from there.')
+        return
     console.show_activity('Checking %s...' % REPO)
     try:
         apps = check()
