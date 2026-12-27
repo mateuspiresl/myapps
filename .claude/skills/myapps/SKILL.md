@@ -45,11 +45,6 @@ that was checked (below).
    (`"."` puts files at the top of `myapps/`, used only by the updater). Keep runtime data
    out of the repo: apps write it next to themselves on the phone. Use the **pythonista** skill
    for building it.
-   - **Web apps** (preferred for anything with screens): HTML + JavaScript in `apps/<app-name>/` with
-     an `app.json`, run by `apps/web-host/`, which gives pages native calls (`native.*`). Read the headers
-     of `web_host.py` and `native.js`, and use `apps/sticker-packs-web/` as the example. They need a
-     `pythonista.json` too. Add missing native calls to the host, for every app to use. Test with
-     `web_host.py --desktop` and a headless browser.
 5. **Other kinds** (scripts, services, web pages): no marker file. Put run or deploy steps in the
    header, and anything shared in the README.
 6. Check it (below), commit, push, and tell Mateus how to get it: for Pythonista apps, run
