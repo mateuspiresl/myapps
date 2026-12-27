@@ -97,6 +97,9 @@ where opening any file took over a second. A copy is kept there as a backup, see
 
 WHATSAPP RULES THE CODE FOLLOWS (re-check https://raw.githubusercontent.com/
 WhatsApp/stickers/main/iOS/README.md when changing sending or encoding)
+  - The hand-off follows WhatsApp's sample app (iOS/WAStickersThirdParty/Interoperability.swift):
+    setItems:options: with localOnly and a 60 s expiration, then the link, on the main thread. If that
+    fails, plain setData. ios_app_store_link is optional: people who get a sticker can open it.
   - Pasteboard type net.whatsapp.third-party.sticker-pack, JSON {identifier, name,
     publisher, tray_image (base64 PNG 96x96, <=50 KB), animated_sticker_pack,
     stickers: [{image_data (base64 WebP), emojis, sound_data (optional)}]}.
@@ -265,6 +268,8 @@ MIN_STICKERS, MAX_STICKERS = 3, 30
 DEFAULT_EMOJI = '\U0001F642'
 PASTEBOARD_TYPE = 'net.whatsapp.third-party.sticker-pack'
 WHATSAPP_URL = 'whatsapp://stickerPack'
+PASTEBOARD_SECONDS = 60.0         # the pack leaves the clipboard after this, as in WhatsApp's sample app
+APP_STORE_LINK = 'https://apps.apple.com/app/pythonista-3/id1085978097'    # the app that sends the packs
 
 
 # =====================================================================
@@ -2129,10 +2134,16 @@ def save_from_share_sheet():
 
 @on_main_thread
 def open_whatsapp():
-    app = ObjCClass('UIApplication').sharedApplication()
-    try:
-        app.openURL_options_completionHandler_(nsurl(WHATSAPP_URL), ns({}), None)
-    except Exception:
+    @on_main_thread
+    def go():
+        try:
+            ObjCClass('UIApplication').sharedApplication().openURL_options_completionHandler_(
+                nsurl(WHATSAPP_URL), ns({}), None)
+            return True
+        except Exception as e:
+            log('open WhatsApp: %r' % e)
+            return False
+    if not go():
         webbrowser.open(WHATSAPP_URL)
 
 
@@ -2170,11 +2181,44 @@ def build_payload(p):
         'tray_image': base64.b64encode(tray).decode('ascii'),
         'animated_sticker_pack': bool(p.get('animated')),
         'stickers': stickers,
+        'ios_app_store_link': APP_STORE_LINK,
     }).encode('utf-8')
+
+
+def put_like_sample(payload):
+    """The way WhatsApp's own sample app does it: one item, for this device only, that expires."""
+    uikit = ctypes.CDLL('/System/Library/Frameworks/UIKit.framework/UIKit')
+    option = lambda name: ObjCInstance(ctypes.c_void_p.in_dll(uikit, 'UIPasteboardOption' + name))
+
+    @on_main_thread
+    def put():
+        try:
+            data = ObjCClass('NSData').dataWithBytes_length_(payload, len(payload))
+            item = ObjCClass('NSDictionary').dictionaryWithObject_forKey_(data, ns(PASTEBOARD_TYPE))
+            options = ObjCClass('NSMutableDictionary').dictionary()
+            options.setObject_forKey_(ObjCClass('NSNumber').numberWithBool_(True), option('LocalOnly'))
+            options.setObject_forKey_(
+                ObjCClass('NSDate').dateWithTimeIntervalSinceNow_(PASTEBOARD_SECONDS), option('ExpirationDate'))
+            ObjCClass('UIPasteboard').generalPasteboard().setItems_options_(
+                ObjCClass('NSArray').arrayWithObject_(item), options)
+            return None
+        except Exception as e:
+            return e
+    error = put()
+    if error:
+        raise error
 
 
 def put_on_pasteboard(payload):
     pb = ObjCClass('UIPasteboard').generalPasteboard()
+    try:
+        put_like_sample(payload)
+        if pb.dataForPasteboardType_(PASTEBOARD_TYPE) is not None:
+            log('pasteboard: %d KB, this device only, expires in %d s' % (len(payload) // 1024, PASTEBOARD_SECONDS))
+            return pb
+        log('pasteboard: empty after setItems, using setData')
+    except Exception as e:
+        log('pasteboard: setItems failed, using setData: %r' % e)
     try:
         data = ns(payload)
     except Exception:
