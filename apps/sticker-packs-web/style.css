@@ -19,6 +19,7 @@ header button{min-width:44px;height:44px;padding:0 8px;color:var(--accent);white
 .home header h1{text-align:left;font-size:30px;font-weight:700;letter-spacing:-.02em;padding-left:10px}.home header .side:first-child{display:none}
 .info{flex:none;padding:0 18px 10px;color:var(--soft);font-size:14px}
 .scroll{flex:1;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;padding-bottom:calc(var(--bottom) + 16px)}
+.note{min-height:20px;padding:18px;text-align:center;color:var(--soft);font-size:13px}
 .empty{padding:64px 32px;text-align:center;color:var(--soft)}
 footer{flex:none;display:flex;gap:10px;padding:10px 14px calc(var(--bottom) + 10px);border-top:1px solid var(--line)}
 .btn{flex:1;min-height:50px;border-radius:14px;font-weight:600;background:var(--cell)}

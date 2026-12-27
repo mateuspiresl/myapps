@@ -27,8 +27,8 @@ apps/<app-name>/   one folder per app, of any kind
 
 | App | Kind | What it does |
 |---|---|---|
-| [sticker-packs](apps/sticker-packs/sticker_packs.py) | Pythonista (iPhone) | WhatsApp sticker packs: static, animated and with sound; Pinterest sync; videos and files shared from other apps; editor |
-| [sticker-packs-web](apps/sticker-packs-web/index.html) | Web app (in Web Host) | The same sticker app rewritten as a web page, to compare the two approaches; keeps its own copy of the packs |
+| [sticker-packs-web](apps/sticker-packs-web/index.html) | Web app (in Web Host) | WhatsApp sticker packs: static, animated and with sound; Pinterest sync; videos and files shared from other apps; editor; iCloud backup |
+| [sticker-packs](apps/sticker-packs/sticker_packs.py) | Pythonista (iPhone) | Opens the app above, for home-screen icons and the share sheet |
 | [web-host](apps/web-host/web_host.py) | Pythonista (iPhone) | Runs web apps full screen and gives them native calls (photos, video, clipboard, HTTP, files) through `native.*` |
 | [pythonista-updater](apps/pythonista-updater/update_apps.py) | Pythonista (iPhone) | Shows which Pythonista apps have new versions here and updates them (all or chosen) |
 
@@ -42,7 +42,10 @@ They live in a `myapps` folder in Pythonista's iCloud that mirrors `apps/`, with
 myapps/                      (Pythonista iCloud)
   update_apps.py
   .app_backups/
-  sticker-packs/sticker_packs.py   (its data is in local storage, see its header)
+  sticker-packs/sticker_packs.py   (opens the sticker app)
+  sticker-packs-web/               (the sticker app; its data is in local storage)
+  web-host/
+  backups/                         (copies of the web apps' data)
 ```
 
 - **New phone:** put `update_apps.py` in `myapps/` and run it. It installs everything else.

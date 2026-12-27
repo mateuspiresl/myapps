@@ -171,14 +171,14 @@ function swipeBack(s) {                                  // from the left edge, 
 // ---------- packs list ----------
 
 function packsScreen() {
-  const s = screen('Sticker packs', {back: '', kind: '.home'}), list = el('div.scroll');
+  const s = screen('Stickers', {back: '', kind: '.home'}), list = el('div.scroll');
   s.root.append(list);
-  s.actions([['New', async () => { const p = await createPack(); if (p) push(packScreen(p)); }], ['Sync', async () => { if (await runSync()) push(inboxScreen()); }], ['More', more]]);
-  async function more() {
-    const r = await choose('Sticker Packs Web', [['Copy packs from Sticker Packs', 'copy'], ['Close the app', 'close']]);
-    if (r === 'close') await native.app.close();
-    if (r === 'copy') await copyPacks(true);
-  }
+  s.actions([['New', async () => { const p = await createPack(); if (p) push(packScreen(p)); }], ['Sync', async () => { if (await runSync()) push(inboxScreen()); }], ['Close', () => native.app.close()]]);
+  // the backup's state, under the list
+  const note = el('div.note'), watch = setInterval(async () => {
+    if (document.hidden || working || stack[stack.length - 1] !== s) return;
+    try { note.textContent = (await native.backup.info()).text; } catch (e) { clearInterval(watch); }
+  }, 2000);
   s.refresh = () => {
     const n = store.inbox.items.length;
     list.replaceChildren(
@@ -189,7 +189,7 @@ function packsScreen() {
         return el('button.row', {onclick: () => push(packScreen(p))}, el('div.icon', {}, first && img),
           el('div.text', {}, el('b', {}, p.name), el('small', {}, statusOf(p))), isNew && el('span.dot'));
       }),
-      ...(store.packs.length ? [] : [el('div.empty', {}, 'No packs yet. Tap New to make one, or Sync to get images from Pinterest.')]));
+      ...(store.packs.length ? [] : [el('div.empty', {}, 'No packs yet. Tap New to make one, or Sync to get images from Pinterest.')]), note);
   };
   return s;
 }
@@ -225,14 +225,11 @@ async function runSync() {
   await say('Sync done', `${r.added ? plural(r.added, 'new image') + ' downloaded.' : 'No new pins.'}${r.failed ? ` ${r.failed} failed; the next sync tries again.` : ''} ${r.total} images on the board.`);
   return r.added > 0;
 }
-async function copyPacks(asked) {
-  const info = await native.import.info({label: 'packs'});
-  const n = info.names.filter(x => !x.startsWith('_') && !x.includes('.')).length;
-  if (!info.exists || !n) { if (asked) await say('Nothing to copy', "The Python app's packs were not found on this phone."); return; }
-  const some = store.packs.length || store.inbox.items.length;
-  if (!await confirm(`Copy ${plural(n, 'pack')}?`, 'From your Sticker Packs app, with its inbox. That app keeps everything as it is; changes here won\'t show there.'
-    + (some ? '\n\nThis replaces the packs and inbox in this app.' : ''), 'Copy', !!some)) return;
-  await busy('Copying your packs...', async () => { await S.importPacks(); stills.clear(); await previews.load(); });
+/** On a phone without any data: offer what the iCloud backup has. */
+async function offerRestore() {
+  const {files: saved} = await native.backup.check();
+  if (!saved || !await confirm('Restore your packs?', 'Your iCloud backup has packs that are not on this phone.', 'Restore', false)) return;
+  await busy('Restoring from iCloud...', async () => { await native.backup.restore(); await S.load(); });
   stack[0].refresh();
 }
 
@@ -495,7 +492,7 @@ async function importShared() {
     await Promise.all([S.load(), previews.load()]);
     push(packsScreen());
     native.log(`started in ${Math.round(performance.now() - t)} ms (page ${Math.round(performance.now())} ms), ${store.packs.length} packs, ${store.inbox.items.length} in inbox`);
-    if (!store.packs.length && !store.inbox.items.length) await copyPacks(false);
+    if (!store.packs.length && !store.inbox.items.length) await offerRestore();
     await importShared();
     setTimeout(() => previews.prune().catch(e => native.log('prune: ' + e)), 4000);
   } catch (e) { native.log(`start failed: ${e && e.stack || e}`); await say('The app could not start', e.message); }

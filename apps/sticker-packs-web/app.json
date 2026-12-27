@@ -1,9 +1,9 @@
 {
-  "name": "Sticker Packs Web",
+  "name": "Sticker Packs",
   "main": "index.html",
-  "native": ["photos", "clipboard", "http", "media", "open", "share", "import"],
+  "native": ["photos", "clipboard", "http", "media", "open", "share"],
   "hosts": ["pinterest.com", "pinimg.com"],
   "open_urls": ["whatsapp://stickerPack"],
   "receives_files": true,
-  "import_from": {"packs": "StickerPacksData/StickerPacks"}
+  "backup": ["packs"]
 }

@@ -1,6 +1,6 @@
 /* Packs, inbox and settings: what is stored, and the operations on it. No screen code.
    packs/<id>/pack.json {id, name, publisher, animated, tray, edit, sent, copy, seq, created,
-     stickers: [{file, src, crop, rot90, fine, emojis, sound, enc}]}   same format as the Python app
+     stickers: [{file, src, crop, rot90, fine, emojis, sound, enc}]}
    packs/_inbox/inbox.json {items: [{key, file, added, animated, sound}], seen, dismissed, gifs, videos}
    packs/settings.json {publisher, board_url}
    previews/  small copies for the grids; can be made again at any time */
@@ -161,15 +161,6 @@ export async function openVideo(video, audio, maxSeconds = 10) {
   return {blob, sound};
 }
 
-// ---------- copying from the Python app ----------
-
-export async function importPacks() {
-  await native.import.copy({label: 'packs', dst: 'packs'});
-  await files.remove('previews');
-  await load();
-  for (const p of store.packs) { p.sent = -1; p.copy = 0; await savePack(p); }     // never sent from this app
-}
-
 // ---------- WhatsApp ----------
 
 const base64 = blob => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.slice(r.result.indexOf(',') + 1)); r.onerror = () => no(r.error); r.readAsDataURL(blob); });
@@ -180,7 +171,7 @@ export async function sendPack(p) {
   const icon = M.canvas(96, 96), first = await M.decode(new Blob([M.firstFrame(await bytes(stickerPath(p, p.stickers[p.tray] || p.stickers[0])))]));
   icon.getContext('2d').imageSmoothingQuality = 'high';
   icon.getContext('2d').drawImage(first, 0, 0, 96, 96);
-  // "_web" keeps these packs apart from the ones the Python app sent: WhatsApp goes by the identifier
+  // WhatsApp knows a pack by its identifier, so its form must never change ("_web" is only history)
   const head = {identifier: p.id + '_web' + (p.copy ? '_c' + p.copy : ''), name: p.name, publisher: p.publisher,
     tray_image: await base64(await M.toBlob(icon)), animated_sticker_pack: !!p.animated};
   const parts = [JSON.stringify(head).slice(0, -1), ',"stickers":['];          // in pieces: it can be 20 MB

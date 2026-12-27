@@ -78,7 +78,7 @@ export async function sync(progress, signal) {
   const box = store.inbox;
   progress('Checking your Pinterest board...');
   const pins = await boardPins(store.settings.board_url || BOARD), seen = new Set(box.seen), gifs = new Set(box.gifs), videos = new Set(box.videos);
-  // pins stored as stills by older versions of the Python app are fetched once more
+  // pins stored as stills by an older version are fetched once more
   const isNew = pins.filter(p => !seen.has(p.key) || (/\.gif$/i.test(p.image) && !gifs.has(p.key)) || (p.video && !videos.has(p.key)));
   let added = 0, failed = 0;
   for (const [i, pin] of isNew.entries()) {

@@ -13,12 +13,12 @@ A WEB APP
   A folder next to this one (myapps/<app>/ on the phone, apps/<app>/ in the repo) with app.json:
     name            shown in the launcher
     main            first page, default index.html
-    native          groups of calls it may use: photos, clipboard, http, media, open, share, import
-                    (files, screen, log and app are always allowed)
+    native          groups of calls it may use: photos, clipboard, http, media, open, share
+                    (files, backup, screen, log and app are always allowed)
     hosts           domains it may reach with native.http (subdomains included)
     open_urls       URL prefixes it may open in other apps
     receives_files  true: files shared to the host go to this app
-    import_from     {label: folder under Documents} it may copy into its own data (read only)
+    backup          data folders to keep a copy of in iCloud
   Its pages load the API with <script src="../../host/native.js"></script>.
 
 LAUNCHING
@@ -35,6 +35,10 @@ STORAGE (Pythonista's local storage, ~/Documents/WebApps/)
   incoming/<app>/      shared files the app has not taken yet
   code/<app>/          local copies of the app's own files (opening files in iCloud takes about
                        a second each); refreshed at launch when size or date differ
+  backed_up/<app>.json what the iCloud backup already has
+  In iCloud, next to the apps: myapps/backups/<app>/, the copy of the folders in app.json's backup.
+  It follows every change by a few seconds and is only read to restore it on a phone without data.
+  It's made for one phone: a second one would write over it.
   debug.log            the host's own log: launch steps, calls that fail, slow calls
 
 HOW IT WORKS
@@ -82,9 +86,9 @@ from urllib.parse import unquote, urlsplit
 HERE = os.path.dirname(os.path.abspath(__file__))
 APPS_DIR = os.path.dirname(HERE)
 BASE = os.path.join(os.path.expanduser('~'), 'Documents', 'WebApps')
-DOCUMENTS = os.path.join(os.path.expanduser('~'), 'Documents')
+BACKUPS = os.path.join(APPS_DIR, 'backups')
 WAIT = 20                                        # seconds before a call answers "pending"
-ALWAYS = {'files', 'screen', 'log', 'app'}
+ALWAYS = {'files', 'backup', 'screen', 'log', 'app'}
 TYPES = {'.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm',
          '.webp': 'image/webp', '.json': 'application/json', '.opus': 'audio/ogg',
          '.heic': 'image/heic', '.svg': 'image/svg+xml', '.css': 'text/css', '.html': 'text/html'}
@@ -140,6 +144,7 @@ class WebApp(object):
         self.data = os.path.join(BASE, 'data', folder)
         self.incoming = os.path.join(BASE, 'incoming', folder)
         self.info = {}
+        self.backup = None
         self.ready = False
         self.lock = threading.Lock()
 
@@ -188,11 +193,18 @@ class WebApp(object):
             tmp = os.path.join(self.data, 'tmp')
             shutil.rmtree(tmp, ignore_errors=True)
             os.makedirs(tmp, exist_ok=True)
+            if self.info.get('backup'):
+                self.backup = Backup(self, self.info['backup'])
+                self.backup.soon(10)             # what the last run didn't finish
             self.ready = True
             return self
 
     def path(self, rel):
         return safe_join(self.data, rel)
+
+    def touched(self, *paths):
+        for p in paths if self.backup else ():
+            self.backup.touched(p)
 
     def new_tmp(self, ext=''):
         """(absolute path, path as the page knows it) of a new temporary file."""
@@ -203,6 +215,155 @@ class WebApp(object):
 
     def log(self, msg):
         log(msg, os.path.join(self.data, 'debug.log'))
+
+
+class Backup(object):
+    """Keeps a copy of some of an app's data folders in iCloud, on its own thread: writing there
+    is slow. One way only, phone to iCloud. A file is removed from iCloud only if this phone put
+    it there and it's gone here; with no data here at all, iCloud is left alone."""
+
+    def __init__(self, app, folders):
+        self.app, self.folders = app, folders
+        self.target = os.path.join(BACKUPS, app.folder)
+        self.index = os.path.join(BASE, 'backed_up', app.folder + '.json')   # {file: [size, mtime]}
+        self.lock, self.work_lock = threading.Lock(), threading.Lock()
+        self.running, self.due, self.text = False, 0.0, ''
+
+    def touched(self, path):
+        """Call after a change to path (as the page knows it)."""
+        if str(path).strip('/').split('/')[0] in self.folders:
+            self.soon()
+
+    def soon(self, wait=5):
+        """Back up once nothing has changed for `wait` seconds."""
+        with self.lock:
+            self.due = time.time() + wait
+            if self.running:
+                return
+            self.running = True
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def work(self):
+        try:
+            while True:
+                due = self.due
+                while time.time() < due:
+                    time.sleep(0.5)
+                    due = self.due
+                try:
+                    with self.work_lock:
+                        self.run()
+                except NameError:
+                    raise
+                except Exception as e:
+                    log('backup of %s failed: %r' % (self.app.folder, e))
+                    self.text = 'iCloud backup failed. It tries again after the next change.'
+                with self.lock:
+                    if self.due == due:
+                        self.running = False
+                        return
+        except NameError:                        # another script started: Pythonista cleared this
+            pass                                 # one. The next launch goes on from here.
+
+    def here(self):
+        out = {}
+        for folder in self.folders:
+            for top, _, files in os.walk(os.path.join(self.app.data, folder)):
+                for f in files:
+                    full = os.path.join(top, f)
+                    try:
+                        st = os.stat(full)
+                    except OSError:
+                        continue
+                    if not f.endswith('.tmp'):
+                        out[os.path.relpath(full, self.app.data)] = [st.st_size, st.st_mtime]
+        return out
+
+    def has_data(self):
+        return any(os.path.basename(n) != 'settings.json' for n in self.here())
+
+    def run(self):
+        t0, here, done = time.time(), self.here(), read_json(self.index, {})
+        if not here:
+            self.text = ''
+            return
+        # .json files last: they name the others, so what is in iCloud always fits together
+        todo = sorted((n for n in here if done.get(n) != here[n]), key=lambda n: (n.endswith('.json'), n))
+        gone = [n for n in done if n not in here]
+        os.makedirs(os.path.dirname(self.index), exist_ok=True)
+        for k, n in enumerate(todo):
+            self.text = 'Backing up to iCloud, %d left' % (len(todo) - k)
+            dst = os.path.join(self.target, n)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            try:
+                shutil.copyfile(os.path.join(self.app.data, n), dst + '.tmp')
+            except FileNotFoundError:
+                if os.path.exists(os.path.join(self.app.data, n)):
+                    raise
+                continue                         # deleted meanwhile; the next round handles it
+            os.replace(dst + '.tmp', dst)
+            done[n] = here[n]
+            self.save_index(done)                # after every file: closing the app loses nothing
+        for n in gone:
+            for remove in (lambda: os.remove(os.path.join(self.target, n)),
+                           lambda: os.rmdir(os.path.dirname(os.path.join(self.target, n)))):
+                try:
+                    remove()                     # the folder only goes if it's empty
+                except OSError:
+                    pass
+            del done[n]
+        self.save_index(done)
+        if todo or gone:
+            log('backup of %s: %d copied, %d removed in %.1f s'
+                % (self.app.folder, len(todo), len(gone), time.time() - t0))
+        self.text = 'Backed up to iCloud'
+
+    def save_index(self, done):
+        with open(self.index + '.tmp', 'w', encoding='utf-8') as f:
+            json.dump(done, f)
+        os.replace(self.index + '.tmp', self.index)
+
+    def saved(self):
+        """(files in the backup, how many of them iCloud hasn't downloaded to this phone)"""
+        names, waiting = [], 0
+        for folder in self.folders:
+            for top, _, files in os.walk(os.path.join(self.target, folder)):
+                for f in files:
+                    if f.startswith('.') and f.endswith('.icloud'):
+                        waiting += 1             # a placeholder
+                        f = f[1:-7]
+                    if not f.startswith('.') and not f.endswith('.tmp'):
+                        names.append(os.path.relpath(os.path.join(top, f), self.target))
+        return names, waiting
+
+    def restore(self):
+        """Copy the backup back to a phone that has none of this data."""
+        names, waiting = self.saved()
+        if waiting:
+            raise CallError('%d files are in iCloud but not on this phone. In the Files app, open '
+                            'Pythonista 3 > myapps > backups, touch and hold the %s folder, tap '
+                            'Download Now, then try again.' % (waiting, self.app.folder), 'icloud')
+        with self.work_lock:
+            if self.has_data():
+                raise CallError('There is already data on this phone.', 'backup')
+            part = os.path.join(self.app.data, 'restore.partial')
+            shutil.rmtree(part, ignore_errors=True)
+
+            def one(n):
+                dst = os.path.join(part, n)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copyfile(os.path.join(self.target, n), dst)
+            with ThreadPoolExecutor(6) as pool:
+                list(pool.map(one, names))
+            for folder in self.folders:          # everything arrived: put it in place
+                if os.path.isdir(os.path.join(part, folder)):
+                    shutil.rmtree(os.path.join(self.app.data, folder), ignore_errors=True)
+                    os.replace(os.path.join(part, folder), os.path.join(self.app.data, folder))
+            shutil.rmtree(part, ignore_errors=True)
+            os.makedirs(os.path.dirname(self.index), exist_ok=True)
+            self.save_index(self.here())         # iCloud has all of it already
+        log('backup of %s: %d files restored' % (self.app.folder, len(names)))
+        return len(names)
 
 
 def find_apps():
@@ -254,46 +415,37 @@ def files_remove(app, paths):
                 os.remove(full)
             except FileNotFoundError:
                 pass
+        app.touched(p)
 
 
 def files_move(app, src, dst):
     a, b = not_root(app, src), not_root(app, dst)
     os.makedirs(os.path.dirname(b), exist_ok=True)
     shutil.move(a, b)
+    app.touched(src, dst)
 
 
 def files_copy(app, src, dst):
     a, b = app.path(src), not_root(app, dst)
     os.makedirs(os.path.dirname(b), exist_ok=True)
     shutil.copyfile(a, b)
+    app.touched(dst)
 
 
-def import_source(app, label):
-    rel = (app.info.get('import_from') or {}).get(label)
-    if not rel:
-        raise CallError('Not in app.json import_from: %s' % label, 'forbidden')
-    return safe_join(DOCUMENTS, rel)
+def backup_info(app):
+    return {'text': app.backup.text if app.backup else ''}
 
 
-def import_info(app, label):
-    """Whether the folder exists, and what is at its top."""
-    root = import_source(app, label)
-    return {'exists': os.path.isdir(root), 'names': sorted(os.listdir(root)) if os.path.isdir(root) else []}
+def backup_check(app):
+    """How many files a restore would bring; 0 if this phone has data. Reads iCloud: slow."""
+    b = app.backup
+    return {'files': len(b.saved()[0]) if b and not b.has_data() else 0}
 
 
-def import_copy(app, label, dst):
-    """Copy the folder to dst in the app's data, replacing it. The source is only read. The
-    copy is finished before the old folder goes."""
-    root, full = import_source(app, label), not_root(app, dst)
-    part, old = full + '.partial', full + '.old'
-    for p in (part, old):
-        shutil.rmtree(p, ignore_errors=True)
-    shutil.copytree(root, part)
-    if os.path.exists(full):
-        os.replace(full, old)
-    os.replace(part, full)
-    shutil.rmtree(old, ignore_errors=True)
-    return {'files': sum(len(f) for _, _, f in os.walk(full))}
+def backup_restore(app):
+    if not app.backup:
+        raise CallError('This app has no backup.', 'backup')
+    return {'files': app.backup.restore()}
 
 
 def allowed_host(app, url):
@@ -378,7 +530,7 @@ def save_shared(app, items):
 CALLS = {
     'files.list': files_list, 'files.remove': files_remove, 'files.move': files_move,
     'files.copy': files_copy,
-    'import.info': import_info, 'import.copy': import_copy,
+    'backup.info': backup_info, 'backup.check': backup_check, 'backup.restore': backup_restore,
     'http.request': http_request, 'share.take': share_take,
     'log.write': lambda app, text: app.log(str(text)[:4000]),
 }
@@ -673,6 +825,7 @@ def handler_for(host):
             finally:
                 if os.path.exists(tmp):
                     os.remove(tmp)
+            app.touched(rest)
             self.reply(200, {'ok': True})
     return Handler
 
@@ -721,7 +874,7 @@ def main_ios():
 
 
 def main_desktop(argv):
-    global BASE, DOCUMENTS
+    global BASE, BACKUPS
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument('--desktop', action='store_true')
@@ -730,7 +883,7 @@ def main_desktop(argv):
     ap.add_argument('--photos', default='')
     o = ap.parse_args(argv)
     BASE = os.path.abspath(o.data)
-    DOCUMENTS = os.path.join(BASE, 'documents')
+    BACKUPS = os.path.join(BASE, 'backups')
     desk = load_native('native_desktop')
     desk.PHOTOS, desk.PASTEBOARD = o.photos, os.path.join(BASE, 'pasteboard')
     host = Host(o.port)
