@@ -99,7 +99,7 @@ WHATSAPP RULES THE CODE FOLLOWS (re-check https://raw.githubusercontent.com/
 WhatsApp/stickers/main/iOS/README.md when changing sending or encoding)
   - The hand-off follows WhatsApp's sample app (iOS/WAStickersThirdParty/Interoperability.swift):
     setItems:options: with localOnly and a 60 s expiration, then the link, on the main thread. If that
-    fails, plain setData. ios_app_store_link is optional: people who get a sticker can open it.
+    fails, plain setData.
   - Pasteboard type net.whatsapp.third-party.sticker-pack, JSON {identifier, name,
     publisher, tray_image (base64 PNG 96x96, <=50 KB), animated_sticker_pack,
     stickers: [{image_data (base64 WebP), emojis, sound_data (optional)}]}.
@@ -269,7 +269,6 @@ DEFAULT_EMOJI = '\U0001F642'
 PASTEBOARD_TYPE = 'net.whatsapp.third-party.sticker-pack'
 WHATSAPP_URL = 'whatsapp://stickerPack'
 PASTEBOARD_SECONDS = 60.0         # the pack leaves the clipboard after this, as in WhatsApp's sample app
-APP_STORE_LINK = 'https://apps.apple.com/app/pythonista-3/id1085978097'    # the app that sends the packs
 
 
 # =====================================================================
@@ -2181,7 +2180,6 @@ def build_payload(p):
         'tray_image': base64.b64encode(tray).decode('ascii'),
         'animated_sticker_pack': bool(p.get('animated')),
         'stickers': stickers,
-        'ios_app_store_link': APP_STORE_LINK,
     }).encode('utf-8')
 
 
