@@ -291,11 +291,17 @@ function packScreen(p) {
   }
   async function send() { await busy('Sending to WhatsApp...', () => S.sendPack(p)); s.refresh(); }
   async function more() {
-    const r = await choose(p.name, [['Rename pack', 'name'], ['Change publisher', 'publisher'], p.animated && ['Re-encode all', 'encode'], ['Send as a new copy', 'copy'], ['Delete pack', 'delete', true]]);
+    const r = await choose(p.name, [['Rename pack', 'name'], ['Change publisher', 'publisher'], p.animated && ['Re-encode all', 'encode'], ['Send as a new copy', 'copy'], ['WhatsApp ID', 'id'], ['Delete pack', 'delete', true]]);
     if (r === 'name') { const n = await ask('Pack name', 'Shown in WhatsApp', p.name); if (n) { p.name = n.slice(0, 128); await S.changed(p); } }
     if (r === 'publisher') { const n = await ask('Publisher', '', p.publisher); if (n) { p.publisher = n.slice(0, 128); await S.setting('publisher', p.publisher); await S.changed(p); } }
     if (r === 'copy' && await confirm('Send as a new copy?', 'WhatsApp will add this as a separate pack. Remove the old copy afterwards in WhatsApp (Stickers > Edit).', 'Send', false)) { p.copy = (p.copy || 0) + 1; await S.savePack(p); return send(); }
     if (r === 'encode') await reencode();
+    if (r === 'id') {
+      const {now, old, options} = await S.idInfo(p);
+      const was = old ? `The old app had: copy ${old.copy || 0}, sent ${old.sent ?? -1}, edit ${old.edit || 0}.` : 'The old app has no record of this pack.';
+      const pick = await choose(`Sent to WhatsApp as\n${now}\n\n${was}\n\nTap an ID to send the pack with it. If WhatsApp offers to add the pack, cancel there and try another.`, options.map(o => [o.id, o]));
+      if (pick) { await S.setId(p, pick); return send(); }
+    }
     if (r === 'delete' && await confirm(`Delete "${p.name}"?`, 'Its stickers are deleted from this app. Packs already in WhatsApp stay there until you remove them there.', 'Delete')) { await S.deletePack(p); return pop(); }
     if (r) s.refresh();
   }

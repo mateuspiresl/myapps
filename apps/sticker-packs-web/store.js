@@ -168,8 +168,8 @@ const base64 = blob => new Promise((ok, no) => { const r = new FileReader(); r.o
 
 /** Set p.wa, the identifier WhatsApp knows the pack by ("_c<copy>" is added after Send as a new copy).
     Packs that came from the earlier Python app get the identifier, copy number and sent state they had
-    there, so WhatsApp takes them for the packs it already has. Packs first sent from here, while this app
-    added "_web" to identifiers, keep that. Once set, wa never changes. */
+    there, meant to match the packs WhatsApp already has. Packs first sent from here, while this app
+    added "_web" to identifiers, keep that. Once set, only the WhatsApp ID screen changes wa. */
 async function whatsappId(p) {
   if (p.wa) return;
   const old = await native.outside.readJSON({label: 'old', path: p.id + '/pack.json'});
@@ -181,6 +181,20 @@ async function whatsappId(p) {
   native.log(`id of "${p.name}": ${p.wa}${p.copy ? '_c' + p.copy : ''}`);
 }
 
+const fullId = (wa, copy) => wa + (copy ? '_c' + copy : '');
+/** For the WhatsApp ID screen: {now, old, options: [{id, wa, copy}]}. old: what the earlier Python app
+    recorded for this pack, or null. */
+export async function idInfo(p) {
+  await whatsappId(p);
+  const old = await native.outside.readJSON({label: 'old', path: p.id + '/pack.json'}), options = [];
+  const add = (wa, copy) => { const id = fullId(wa, copy); if (!options.some(o => o.id === id)) options.push({id, wa, copy}); };
+  add(p.wa, p.copy || 0);
+  for (let c = 0; c <= Math.max(2, (old && old.copy) || 0, p.copy || 0); c++) add(p.id, c);
+  add(p.id + '_web', 0);
+  return {now: fullId(p.wa, p.copy), old, options};
+}
+export async function setId(p, {wa, copy}) { p.wa = wa; p.copy = copy; await savePack(p); }
+
 export async function sendPack(p) {
   await whatsappId(p);
   const n = p.stickers.length;
@@ -188,7 +202,7 @@ export async function sendPack(p) {
   const icon = M.canvas(96, 96), first = await M.decode(new Blob([M.firstFrame(await bytes(stickerPath(p, p.stickers[p.tray] || p.stickers[0])))]));
   icon.getContext('2d').imageSmoothingQuality = 'high';
   icon.getContext('2d').drawImage(first, 0, 0, 96, 96);
-  const head = {identifier: p.wa + (p.copy ? '_c' + p.copy : ''), name: p.name, publisher: p.publisher,
+  const head = {identifier: fullId(p.wa, p.copy), name: p.name, publisher: p.publisher,
     tray_image: await base64(await M.toBlob(icon)), animated_sticker_pack: !!p.animated};
   const parts = [JSON.stringify(head).slice(0, -1), ',"stickers":['];          // in pieces: it can be 20 MB
   for (const [i, s] of p.stickers.entries()) {
@@ -198,6 +212,7 @@ export async function sendPack(p) {
   }
   parts.push(']}');
   await files.write('tmp/whatsapp.json', new Blob(parts));
+  native.log(`sending "${p.name}" as ${head.identifier}, ${n} stickers`);
   await native.clipboard.setData({type: 'net.whatsapp.third-party.sticker-pack', path: 'tmp/whatsapp.json'});
   p.sent = p.edit || 0;
   await savePack(p);
