@@ -466,6 +466,24 @@ def video_to_gif(app, path, fps=15, maxSide=400, maxSeconds=10):
     return gif_from_frames(app, frames, fps)
 
 
+def icon_png(app, path, size=96):
+    """The first frame of an image, squeezed into a size x size PNG. Pillow can't read WebP here, iOS can."""
+    from PIL import Image
+    with open(app.path(path), 'rb') as f:
+        raw = f.read()
+    try:
+        img = Image.open(io.BytesIO(raw))
+        img.load()
+    except Exception:
+        uimg = ui.Image.from_data(raw)
+        if uimg is None:
+            raise CallError('This image could not be read.', 'image')
+        img = Image.open(io.BytesIO(uimg.to_png()))
+    full, rel = app.new_tmp('.png')
+    img.convert('RGBA').resize((size, size), Image.LANCZOS).save(full, 'PNG', optimize=True)
+    return {'path': rel, 'size': os.path.getsize(full)}
+
+
 def audio_pcm(app, path, rate=48000, maxSeconds=10):
     lib, asset = libs(), av_asset(app.path(path))
     tracks = asset.tracksWithMediaType_('soun')
@@ -504,7 +522,7 @@ def audio_pcm(app, path, rate=48000, maxSeconds=10):
 
 CALLS = {
     'photos.pick': photos_pick, 'photos.pickVideo': photos_pick_video,
-    'media.videoToGif': video_to_gif, 'media.audioPcm': audio_pcm,
+    'media.videoToGif': video_to_gif, 'media.audioPcm': audio_pcm, 'media.iconPng': icon_png,
     'clipboard.getImage': clipboard_get_image, 'clipboard.setData': clipboard_set_data,
     'open.url': open_url, 'screen.keepAwake': keep_awake,
     'app.insets': app_insets, 'app.close': app_close,

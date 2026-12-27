@@ -34,6 +34,13 @@ def audio_pcm(app, path, rate=48000, maxSeconds=10):
     return {'path': rel, 'rate': rate, 'samples': os.path.getsize(full) // 2}
 
 
+def icon_png(app, path, size=96):
+    from PIL import Image
+    full, rel = app.new_tmp('.png')
+    Image.open(app.path(path)).convert('RGBA').resize((size, size), Image.LANCZOS).save(full, 'PNG', optimize=True)
+    return {'path': rel, 'size': os.path.getsize(full)}
+
+
 def set_data(app, type, path):
     os.makedirs(PASTEBOARD, exist_ok=True)
     shutil.copyfile(app.path(path), os.path.join(PASTEBOARD, type))
@@ -43,7 +50,7 @@ def set_data(app, type, path):
 CALLS = {
     'photos.pick': lambda app, limit=1, maxSide=0: pick(app, ('jpg', 'png', 'gif'), limit),
     'photos.pickVideo': lambda app, maxSeconds=10: (pick(app, ('mp4', 'mov'), 1) or [None])[0],
-    'media.videoToGif': video_to_gif, 'media.audioPcm': audio_pcm,
+    'media.videoToGif': video_to_gif, 'media.audioPcm': audio_pcm, 'media.iconPng': icon_png,
     'clipboard.getImage': lambda app: (pick(app, ('png',), 1) or [None])[0],
     'clipboard.setData': set_data,
     'open.url': lambda app, url: log('would open %s' % url),

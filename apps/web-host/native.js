@@ -13,6 +13,7 @@
    photos.pickVideo({maxSeconds})      {path, size} or null; iOS shows its trim screen
    media.videoToGif({path, fps, maxSide, maxSeconds})     {path, frames, seconds}
    media.audioPcm({path, rate, maxSeconds})   {path, rate, samples} 16-bit mono; null: no sound
+   media.iconPng({path, size})         {path, size}: first frame as a small square PNG
    clipboard.getImage()                {path} or null
    clipboard.setData({type, path})     puts a file on the pasteboard under a custom type
    http.request({url, method, params, headers, cookies, body, saveTo, append})
@@ -96,7 +97,7 @@
   window.native = {
     call, files,
     photos: group('photos', ['pick', 'pickVideo']),
-    media: group('media', ['videoToGif', 'audioPcm']),
+    media: group('media', ['videoToGif', 'audioPcm', 'iconPng']),
     clipboard: group('clipboard', ['getImage', 'setData']),
     http: group('http', ['request']),
     share: group('share', ['take']),

@@ -199,20 +199,21 @@ export async function sendPack(p) {
   await whatsappId(p);
   const n = p.stickers.length;
   if (n < MIN || n > MAX) throw new Error(`A pack needs ${MIN} to ${MAX} stickers. This one has ${n}.`);
-  const icon = M.canvas(96, 96), first = await M.decode(new Blob([M.firstFrame(await bytes(stickerPath(p, p.stickers[p.tray] || p.stickers[0])))]));
-  icon.getContext('2d').imageSmoothingQuality = 'high';
-  icon.getContext('2d').drawImage(first, 0, 0, 96, 96);
-  const head = {identifier: fullId(p.wa, p.copy), name: p.name, publisher: p.publisher,
-    tray_image: await base64(await M.toBlob(icon)), animated_sticker_pack: !!p.animated};
-  const parts = [JSON.stringify(head).slice(0, -1), ',"stickers":['];          // in pieces: it can be 20 MB
+  // Byte for byte what the earlier Python app sent (Python's JSON spacing and escapes, Pillow's icon):
+  // WhatsApp updated packs sent that way, and what it compares isn't documented. Keep it so.
+  const json = v => JSON.stringify(v).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  const icon = await native.media.iconPng({path: stickerPath(p, p.stickers[p.tray || 0] || p.stickers[0]), size: 96}), id = fullId(p.wa, p.copy);
+  const parts = [`{"identifier": ${json(id)}, "name": ${json(p.name)}, "publisher": ${json(p.publisher)}, "tray_image": "`, await base64(await fileBlob(icon.path)),
+    `", "animated_sticker_pack": ${!!p.animated}, "stickers": [`];              // in pieces: it can be 20 MB
   for (const [i, s] of p.stickers.entries()) {
-    parts.push(`${i ? ',' : ''}{"emojis":${JSON.stringify(s.emojis && s.emojis.length ? s.emojis : [EMOJI])},"image_data":"`, await base64(await fileBlob(stickerPath(p, s))), '"');
-    if (s.sound) { const u8 = await files.read(dir(p) + s.sound); if (u8 && u8.byteLength <= M.MAX_SOUND) parts.push(',"sound_data":"', await base64(new Blob([u8])), '"'); }
+    parts.push(`${i ? ', ' : ''}{"image_data": "`, await base64(await fileBlob(stickerPath(p, s))), `", "emojis": [${(s.emojis && s.emojis.length ? s.emojis : [EMOJI]).map(json).join(', ')}]`);
+    if (s.sound) { const u8 = await files.read(dir(p) + s.sound); if (u8 && u8.byteLength <= M.MAX_SOUND) parts.push(', "sound_data": "', await base64(new Blob([u8])), '"'); }
     parts.push('}');
   }
   parts.push(']}');
+  await files.remove(icon.path);
   await files.write('tmp/whatsapp.json', new Blob(parts));
-  native.log(`sending "${p.name}" as ${head.identifier}, ${n} stickers`);
+  native.log(`sending "${p.name}" as ${id}, ${n} stickers`);
   await native.clipboard.setData({type: 'net.whatsapp.third-party.sticker-pack', path: 'tmp/whatsapp.json'});
   p.sent = p.edit || 0;
   await savePack(p);
