@@ -114,14 +114,13 @@ const previews = {
   },
 };
 const stickerPreview = (p, s) => `${p.id}__${s.file}`, inboxPreview = it => `inbox__${it.file}.webp`;
-const using = async (blob, work) => { const src = await S.openImage(blob, 1024); try { return await work(src); } finally { if (src instanceof M.Gif) src.free(); } };
 
 function picture(img, p, s) {
   const path = S.stickerPath(p, s);
   still(path).then(u => { if (!img.getAttribute('src')) img.src = u; }).catch(() => {});
   if (!p.animated) return;
   if ((s.src || '').endsWith('.gif')) previews.show(img, stickerPreview(p, s), async () =>
-    using(await S.fileBlob(S.dir(p) + s.src), src => M.makePreview(src, s.crop || M.FULL, (s.rot90 || 0) * 90 + (s.fine || 0), true)));
+    M.preview(await S.fileBlob(S.dir(p) + s.src), s.crop || M.FULL, (s.rot90 || 0) * 90 + (s.fine || 0), true));
   else if (!s.src) img.src = files.url(path);
 }
 
@@ -151,9 +150,11 @@ function pop() {
   under.root.inert = false; under.refresh();
 }
 function swipeBack(s) {                                  // from the left edge, as in iOS apps
+  // only this strip has a listener that can hold scrolling back, so the rest of the screen reacts at once
+  const edge = el('div.edge'); s.root.append(edge);
   let x0 = null, y0, t0, moving;
-  s.root.addEventListener('touchstart', e => { const t = e.touches[0]; x0 = e.touches.length === 1 && t.clientX < 24 ? t.clientX : null; y0 = t.clientY; t0 = Date.now(); moving = false; }, {passive: true});
-  s.root.addEventListener('touchmove', e => {
+  edge.addEventListener('touchstart', e => { const t = e.touches[0]; x0 = e.touches.length === 1 ? t.clientX : null; y0 = t.clientY; t0 = Date.now(); moving = false; }, {passive: true});
+  edge.addEventListener('touchmove', e => {
     if (x0 === null) return;
     const dx = e.touches[0].clientX - x0, dy = e.touches[0].clientY - y0;
     if (!moving) { if (Math.abs(dy) > 12 && Math.abs(dy) > dx) { x0 = null; return; } if (dx < 8) return; moving = true; s.root.classList.add('drag'); }
@@ -164,7 +165,7 @@ function swipeBack(s) {                                  // from the left edge, 
     moving = false; const dx = e.changedTouches[0].clientX - x0; x0 = null; s.root.classList.remove('drag');
     if (e.type === 'touchend' && (dx > innerWidth / 3 || dx / (Date.now() - t0) > .5)) pop(); else s.root.style.transform = '';
   };
-  s.root.addEventListener('touchend', end); s.root.addEventListener('touchcancel', end);
+  edge.addEventListener('touchend', end); edge.addEventListener('touchcancel', end);
 }
 
 // ---------- packs list ----------
@@ -320,7 +321,7 @@ function packScreen(p) {
     const st = p.stickers[i]; if (!st) return;
     const emoji = (st.emojis && st.emojis.length ? st.emojis : [S.EMOJI]).join(' ');
     const r = await choose(`Sticker ${i + 1}`, [['Edit image', 'edit'], [`Change emoji (${emoji})`, 'emoji'], ['Move to another pack', 'move'], ['Use as pack icon', 'icon'], st.sound && ['Remove sound', 'sound'], ['Delete sticker', 'delete', true]]);
-    if (r === 'edit') { const src = await S.openImage(await S.fileBlob(S.dir(p) + (st.src || st.file))); return push(editScreen(p, st, src)); }
+    if (r === 'edit') { const src = await M.openImage(await S.fileBlob(S.dir(p) + (st.src || st.file))); return push(editScreen(p, st, src)); }
     if (r === 'emoji') { const t = await ask('Emoji', 'Up to 3 emoji, separated by spaces. Used for search in WhatsApp.', emoji); if (t) { st.emojis = t.split(/\s+/).slice(0, 3); await S.changed(p); } }
     if (r === 'move') await move([i]);
     if (r === 'icon') { p.tray = i; await S.changed(p); }
@@ -357,7 +358,7 @@ function inboxScreen(selected = []) {
     const items = store.inbox.items, keys = new Set(items.map(it => it.key));
     g.picked = new Set([...g.picked].filter(k => keys.has(k))); empty.hidden = items.length > 0;
     g.show(items.map((it, i) => ({key: it.key, label: `Image ${i + 1}`, marks: [it.animated && 'play', it.sound && 'sound'].filter(Boolean),
-      load: img => previews.show(img, inboxPreview(it), async () => using(await S.fileBlob(S.inboxPath(it)), src => M.makePreview(src, M.FULL, 0, false)))})));
+      load: img => previews.show(img, inboxPreview(it), async () => M.preview(await S.fileBlob(S.inboxPath(it)), M.FULL, 0, false))})));
   };
   async function add() {
     let its = picked(); const p = await destination(`Add ${plural(its.length, 'image')} to`);

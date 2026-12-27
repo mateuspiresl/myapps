@@ -54,6 +54,9 @@ HOW IT WORKS
     same job, so the page can retry safely.
   - iOS takes the server's socket away while Pythonista is suspended. keep_serving notices the time
     gap and opens the same port again; the page can also ask for it with app://wake.
+  - Taps: native.js clicks buttons and links itself when the finger lifts, instead of waiting for
+    the browser's click, and logs the timing of the first 40 taps ("tap:" lines in the app's
+    debug.log). native_ios.quick_touches stops the views around the page from delaying touches.
   - The web view only opens addresses of this server.
   - Native code is in native_ios.py (the phone) and native_desktop.py (stand-ins).
 
@@ -676,6 +679,7 @@ def handler_for(host):
 
 class LauncherApp(object):
     folder, info = 'launcher', {}
+    log = staticmethod(lambda msg: log('launcher: ' + msg))
 
 
 # =====================================================================

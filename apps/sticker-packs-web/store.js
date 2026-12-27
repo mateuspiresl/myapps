@@ -61,12 +61,7 @@ export async function deleteStickers(p, indexes) {
   await files.remove(gone);
 }
 
-/** The original of an image: a Gif if it's animated, else a canvas. */
-export async function openImage(blob, maxSide) {
-  const u8 = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
-  if (M.isGif(u8)) { const g = new M.Gif(await blob.arrayBuffer()); if (g.animated) return g; g.free(); }
-  return M.decode(blob, maxSide);
-}
+const {openImage} = M;
 export const fileBlob = async path => new Blob([await bytes(path)]);
 
 const make = async (p, src, crop, angle, signal) => {

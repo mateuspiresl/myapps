@@ -103,6 +103,39 @@
     log: text => call('log.write', {text: String(text)}).catch(() => {}),
     app: {home: () => { location.href = root; }, close: () => call('app.close'), insets: () => call('app.insets')},
   };
+  // Taps. iOS may hold a click back for about a third of a second, in case a second tap follows. So
+  // a button is clicked here as soon as the finger lifts, and the late click is dropped, wherever
+  // the page has moved to by then. Listeners are passive: scrolling never waits for them.
+  const passive = {passive: true, capture: true};
+  let touch = null, handled = 0, scrolled = 0, samples = 0;
+  addEventListener('scroll', () => { scrolled = performance.now(); }, passive);
+  addEventListener('touchstart', e => {
+    const t = e.touches[0], now = performance.now();
+    touch = e.touches.length === 1 && now - scrolled > 120 ? {x: t.clientX, y: t.clientY, now, sent: now - e.timeStamp, target: e.target} : null;
+  }, passive);
+  addEventListener('touchmove', e => {
+    const t = e.touches[0];
+    if (touch && Math.hypot(t.clientX - touch.x, t.clientY - touch.y) > 10) touch = null;
+  }, passive);
+  addEventListener('touchcancel', () => { touch = null; }, passive);
+  addEventListener('touchend', e => {
+    const t = touch, now = performance.now(), button = t && t.target.closest && t.target.closest('button, a[href]');
+    touch = null;
+    if (!button || !button.isConnected || now - t.now > 600) return;
+    handled = now;
+    if (!button.disabled) button.click();
+    if (samples++ < 40) {                              // where the time goes, for the log
+      const ran = performance.now(), late = now - e.timeStamp;
+      requestAnimationFrame(() => setTimeout(() => native.log(`tap: down arrived after ${Math.round(t.sent)} ms, held ${Math.round(now - t.now)}, `
+        + `up arrived after ${Math.round(late)}, action ${Math.round(ran - now)}, next frame ${Math.round(performance.now() - ran)}`)));
+    }
+  }, passive);
+  for (const kind of ['mousedown', 'mouseup', 'click']) addEventListener(kind, e => {
+    if (!e.isTrusted || !handled || performance.now() - handled > 1200) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    if (kind === 'click') { if (samples <= 40) native.log(`tap: the browser's own click came ${Math.round(performance.now() - handled)} ms later`); handled = 0; }
+  }, true);
+
   window.addEventListener('error', e => native.log(`page error: ${e.message} (${e.filename}:${e.lineno})`));
   window.addEventListener('unhandledrejection', e => native.log(`page error: ${e.reason && e.reason.stack || e.reason}`));
   document.addEventListener('visibilitychange', () => {

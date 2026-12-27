@@ -143,6 +143,27 @@ def no_automatic_insets(web):
 def show(host, url):
     SCREEN['view'] = HostView(host, url)
     SCREEN['view'].present('fullscreen', hide_title_bar=True, animated=True)
+    ui.delay(quick_touches, 1.0)                 # once it's in its window
+
+
+@on_main_thread
+def quick_touches():
+    """Gestures of the views around the page (like the two-finger swipe that closes it) may hold
+    touches back until they know it isn't theirs. Tell them not to. Not the window's own."""
+    try:
+        view, seen = ObjCInstance(SCREEN['view'].web), []
+        while view and not view.isKindOfClass_(ObjCClass('UIWindow')):
+            found = view.gestureRecognizers()
+            for i in range(found.count() if found else 0):
+                g = found.objectAtIndex_(i)
+                if g.delaysTouchesBegan() or g.delaysTouchesEnded():
+                    seen.append(str(g._get_objc_classname()))
+                    g.setDelaysTouchesBegan_(False)
+                    g.setDelaysTouchesEnded_(False)
+            view = view.superview()
+        log('touches: no longer delayed by %s' % (', '.join(seen) or 'anything'))
+    except Exception as e:
+        log('touches: %r' % e)
 
 
 class Insets(ctypes.Structure):

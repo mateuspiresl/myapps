@@ -21,6 +21,7 @@ DATA
 FILES
   app.js            screens               store.js     packs, inbox, sending to WhatsApp
   media.js          GIF, stickers, WebP, sound          pinterest.js  sync
+  preview-worker.js previews for the grids
   webp.js, encode-worker.js, vendor/      libwebp and libopus (WebAssembly)
   vendor/: @jsquash/webp 1.5.0 (Apache-2.0) and opus-recorder 8.0.5 (MIT), kept here so the app works
   offline and its workers load from the same address.
@@ -31,6 +32,8 @@ OPTIMIZATIONS TO KEEP
   - Frames go to the encoder workers as pixels, one per worker; the rest wait as PNGs.
   - Grids play 200 px copies (previews/), made one at a time while nothing else runs. Until a copy
     exists, a cell shows the sticker's first frame, cut out of the file without decoding it.
+  - Previews are made in a worker, and only the left edge strip has a non-passive touch listener:
+    anything slow on the page's own thread delays every tap.
   - Quality drops before frames do, and its starting point is guessed from 8 frames.
 
 TESTING ON A COMPUTER

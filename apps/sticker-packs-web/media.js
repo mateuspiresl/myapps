@@ -12,7 +12,9 @@ export const FULL = [0, 0, 1, 1];
 
 // ---------- canvases ----------
 
-export const canvas = (w, h) => Object.assign(document.createElement('canvas'), {width: Math.max(1, Math.round(w)), height: Math.max(1, Math.round(h))});
+const inWorker = typeof document === 'undefined';
+export const canvas = (w, h) => { const cw = Math.max(1, Math.round(w)), ch = Math.max(1, Math.round(h));
+  return inWorker ? new OffscreenCanvas(cw, ch) : Object.assign(document.createElement('canvas'), {width: cw, height: ch}); };
 const pen = (c, read) => { const x = c.getContext('2d', read ? {willReadFrequently: true} : undefined); x.imageSmoothingQuality = 'high'; return x; };
 export const toBlob = (c, type = 'image/png', quality) => new Promise((ok, no) =>
   c.toBlob(b => b ? ok(b) : no(new Error('Could not save the image')), type, quality));
@@ -20,6 +22,10 @@ const free = c => { c.width = c.height = 0; };          // iOS limits how much m
 
 /** Decode anything the browser can show (JPEG, PNG, WebP, HEIC on iPhone...) into a canvas. */
 export async function decode(blob, maxSide = 0) {
+  if (inWorker) {
+    const img = await createImageBitmap(blob), k = maxSide ? Math.min(1, maxSide / Math.max(img.width, img.height)) : 1;
+    try { return scaled(img, img.width, img.height, img.width * k, img.height * k); } finally { img.close(); }
+  }
   const url = URL.createObjectURL(blob);
   try {
     const img = new Image();
@@ -255,8 +261,9 @@ class Pool {
   }
   get lanes() { return Math.max(1, this.count || 1); }
   async encode(image, quality, fast) {
-    await this.start();
     const {width, height} = image;
+    if (inWorker) return webp.encode(image.data, width, height, quality, fast);
+    await this.start();
     if (!this.count) return webp.encode(image.data, width, height, quality, fast);
     const w = this.free.pop() || await new Promise(r => this.waiting.push(r));
     if (!w) return webp.encode(image.data, width, height, quality, fast);
@@ -362,8 +369,37 @@ export async function encodeAnimated(src, crop, angle, signal) {
     + `${((drawn - t0) / 1000).toFixed(1)} s, encoded in ${((performance.now() - drawn) / 1000).toFixed(1)} s, ${pool.count} workers ${pool.error}`};
 }
 
-/** A small copy for the grids: 200 px, about 10 fps. */
-export async function makePreview(src, crop, angle, square) {
+/** The original of an image: a Gif if it's animated, else a canvas. */
+export async function openImage(blob, maxSide) {
+  const u8 = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+  if (isGif(u8)) { const g = new Gif(await blob.arrayBuffer()); if (g.animated) return g; g.free(); }
+  return decode(blob, maxSide);
+}
+
+/** A small copy of an image file for the grids: 200 px, about 10 fps. Made in a worker, so the page
+    keeps answering touches; on the page itself only if the worker can't. */
+let maker = null, makerFailed = false;
+export async function preview(blob, crop, angle, square) {
+  if (!makerFailed) {
+    maker = maker || new Worker(new URL('preview-worker.js', import.meta.url), {type: 'module'});
+    const r = await new Promise(ok => {
+      const t = setTimeout(() => ok({broken: 'no answer'}), 60000), end = v => { clearTimeout(t); ok(v); };
+      maker.onmessage = e => end(e.data);
+      maker.onerror = e => end({broken: e.message || 'worker error'});
+      maker.postMessage({blob, crop, angle, square});
+    });
+    if (r.out) return r.out;
+    maker.terminate(); maker = null;
+    if (r.broken) makerFailed = true;                  // it can't run here at all
+    native.log(`preview worker: ${r.broken || r.error}`);
+  }
+  return previewHere(blob, crop, angle, square);
+}
+export async function previewHere(blob, crop, angle, square) {
+  const src = await openImage(blob, 1024);
+  try { return await makePreview(src, crop, angle, square); } finally { if (src instanceof Gif) src.free(); }
+}
+async function makePreview(src, crop, angle, square) {
   let ratio = 1;
   if (!square) ratio = PREVIEW * 1.5 / Math.max(src.width, src.height);
   const out = square ? canvas(PREVIEW, PREVIEW) : canvas(Math.min(src.width, src.width * ratio), Math.min(src.height, src.height * ratio));
@@ -376,7 +412,7 @@ export async function makePreview(src, crop, angle, square) {
     return shot();
   }
   const all = gifTimes(src), keep = pickFrames(all, PREVIEW_FPS), stills = [];
-  for (const i of keep) { paint(src.draw(i)); stills.push(await shot()); }
+  for (const i of keep) { paint(src.draw(i)); stills.push(await shot()); if (!inWorker) await new Promise(r => setTimeout(r)); }
   return square ? animatedWebp(stills, mergeTimes(all, keep), PREVIEW) : animatedWebpSized(stills, mergeTimes(all, keep), out.width, out.height);
 }
 function animatedWebpSized(stills, ms, w, h) {
